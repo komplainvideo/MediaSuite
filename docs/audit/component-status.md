@@ -14,7 +14,7 @@ Date: 2026-12-31
 
 | Component | Status |
 |---|---|
-| BGUtil fallback helper | Local helper; lifecycle tests pending |
+| BGUtil fallback helper | Lifecycle simulations passed; live YouTube validation pending |
 | aria2c adapter | Provenance and license pending |
 | poweramp-open | Provenance and license pending |
 | poweramp-notify-play | Provenance and license pending |
