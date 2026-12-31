@@ -1,0 +1,3056 @@
+#!/data/data/com.termux/files/usr/bin/bash
+
+OUT="/storage/emulated/0/termux/termuxvid"
+DEST="$OUT"
+
+# Tentukan folder output berdasarkan platform URL.
+set_output_dir() {
+    local url="${1,,}"
+    DEST="$OUT"
+
+    case "$url" in
+        *rednote.com/*|*xiaohongshu.com/*|*xhslink.com/*)
+            DEST="$OUT/tevirednote"
+            ;;
+        magnet:?*|*.torrent) DEST="$OUT/tevitorrent" ;;
+        *shopee.co.id/*|*shopee.com/*|*shp.ee/*|*susercontent.com/*)
+            DEST="$OUT/tevishopee"
+            ;;
+        *douyin.com/*|*iesdouyin.com/*) DEST="$OUT/tevidouyin" ;;
+        *kuaishou.com/*|*kuaishou.cn/*) DEST="$OUT/tevikuaishou" ;;
+        *tiktok.com/*|*tiktokv.com/*|*musical.ly/*) DEST="$OUT/tevitiktok" ;;
+        *x.com/*|*twitter.com/*|*t.co/*) DEST="$OUT/tevix" ;;
+        *youtube.com/*|*youtu.be/*|*youtube-nocookie.com/*) DEST="$OUT/teviyoutube" ;;
+        *threads.com/*|*threads.net/*) DEST="$OUT/tevithreads" ;;
+        *instagram.com/*|*instagr.am/*)
+            if [[ "$url" =~ /(reel|reels)/ ]]; then
+                DEST="$OUT/tevireels"
+            else
+                DEST="$OUT/tevinstagram"
+            fi
+            ;;
+        *facebook.com/*|*fb.watch/*)
+            if [[ "$url" =~ /(reel|reels)/ ]]; then
+                DEST="$OUT/tevireels"
+            else
+                DEST="$OUT/tevifacebook"
+            fi
+            ;;
+    esac
+
+    mkdir -p "$DEST" || return 1
+}
+UA="Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36"
+FMT_DEFAULT='bv*+ba/b'
+FMT="$FMT_DEFAULT"
+STAMP="$HOME/.mediadl_lastupdate"
+
+# Prioritas codec:
+# >1080 px sisi terpendek : AV1 > VP9 > H.264 > H.265
+# <=1080 px sisi terpendek: H.264 > H.265 > VP9 > AV1
+# Resolusi diprioritaskan dari sisi terpendek terbesar ke terkecil.
+# Video vertikal ikut menggunakan sisi terpendek.
+
+SUB_ARGS=(
+    --sub-langs "id.*,in"
+    --sub-format "srt/vtt/best"
+    --convert-subs srt
+    --sleep-subtitles 2
+)
+
+check_setup() {
+    local -a pkgs=()
+    local need_pip=0 need_storage=0 ans
+
+    command -v python >/dev/null 2>&1 || pkgs+=(python)
+
+    if ! command -v ffmpeg >/dev/null 2>&1 ||
+       ! command -v ffprobe >/dev/null 2>&1; then
+        pkgs+=(ffmpeg)
+    fi
+
+    command -v termux-wake-lock >/dev/null 2>&1 ||
+        pkgs+=(termux-api)
+
+    if ! command -v yt-dlp >/dev/null 2>&1; then
+        need_pip=1
+    elif command -v python >/dev/null 2>&1 &&
+         ! python -c "import curl_cffi" >/dev/null 2>&1; then
+        need_pip=1
+    fi
+
+    [ -w /storage/emulated/0 ] || need_storage=1
+
+    if [ ${#pkgs[@]} -eq 0 ] &&
+       [ "$need_pip" -eq 0 ] &&
+       [ "$need_storage" -eq 0 ]; then
+        return 0
+    fi
+
+    echo "Ditemukan yang belum siap:"
+    [ ${#pkgs[@]} -gt 0 ] &&
+        echo "  - Paket pkg: ${pkgs[*]}"
+    [ "$need_pip" -eq 1 ] &&
+        echo "  - Paket pip: yt-dlp + curl-cffi"
+    [ "$need_storage" -eq 1 ] &&
+        echo "  - Izin penyimpanan (termux-setup-storage)"
+    echo
+
+    read -r -p "Pasang/atur sekarang? [Y/n]: " ans </dev/tty ||
+        ans=n
+
+    case "$ans" in
+        ''|[Yy]*) ;;
+        *) echo "Dibatalkan."; exit 1 ;;
+    esac
+
+    if [ ${#pkgs[@]} -gt 0 ]; then
+        pkg update -y && pkg install -y "${pkgs[@]}" || {
+            echo "Gagal memasang paket pkg."
+            exit 1
+        }
+    fi
+
+    if [ "$need_pip" -eq 1 ]; then
+        python -m pip install -U "yt-dlp[default,curl-cffi]" || {
+            echo "Gagal memasang yt-dlp/curl-cffi."
+            echo "Coba: pkg install python-cryptography clang libffi openssl"
+            exit 1
+        }
+    fi
+
+    if [ "$need_storage" -eq 1 ]; then
+        termux-setup-storage
+        echo "Izinkan akses penyimpanan di dialog Android..."
+
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            [ -w /storage/emulated/0 ] && break
+            sleep 1
+        done
+
+        if [ ! -w /storage/emulated/0 ]; then
+            echo "Izin penyimpanan belum diberikan. Jalankan ulang skrip."
+            exit 1
+        fi
+    fi
+
+    local cmd
+    for cmd in yt-dlp ffmpeg ffprobe; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            echo "Masih belum terpasang: $cmd"
+            exit 1
+        fi
+    done
+
+    if ! command -v termux-wake-lock >/dev/null 2>&1; then
+        echo "Catatan: termux-api tidak tersedia; wake lock dilewati."
+    fi
+
+    echo "Semua siap."
+    echo
+}
+
+update_ytdlp() {
+    local today last
+
+    today=$(date +%F)
+    last=$(cat "$STAMP" 2>/dev/null)
+
+    [ "$last" = "$today" ] && return 0
+
+    echo "Memperbarui yt-dlp (nightly)..."
+
+    if python -m pip install -U --pre "yt-dlp[default,curl-cffi]" \
+        >/dev/null 2>&1; then
+        echo "$today" > "$STAMP"
+        echo "yt-dlp: $(yt-dlp --version)"
+    else
+        echo "Update gagal; memakai versi terpasang."
+        echo "Akan dicoba lagi saat skrip dijalankan berikutnya."
+    fi
+
+    echo
+}
+
+check_setup
+
+# MEDIADL_COOKIE_WRAPPER
+# Douyin memakai fork khusus; platform lain tetap memakai yt-dlp utama.
+source "$HOME/bin/bgutil-ytdlp-fallback.sh" || exit 1
+
+yt-dlp() {
+    local arg resolved normalized
+    local is_youtube=0
+    local -a normalized_args=()
+    local -a youtube_args=()
+    local -a final_args=()
+
+    for arg in "$@"; do
+        # RedNote shortlink resolution.
+        if [[ "$arg" =~ ^https?://([[:alnum:]-]+\.)*xhslink\.com(/|$) ]]; then
+            resolved=$(curl -LfsS --max-time 25 -o /dev/null \
+                -w '%{url_effective}' -- "$arg" 2>/dev/null || true)
+
+            if [ -n "$resolved" ]; then
+                if [[ "$resolved" == *"/website-login/error?"* ]]; then
+                    resolved=$(python - "$resolved" <<'PYREDNOTE'
+import sys
+from urllib.parse import urlparse, parse_qs
+
+original = sys.argv[1]
+u = urlparse(original)
+target = parse_qs(u.query).get("redirectPath", [""])[0]
+t = urlparse(target)
+
+if (
+    t.scheme in ("http", "https")
+    and (t.hostname == "rednote.com" or
+         (t.hostname and t.hostname.endswith(".rednote.com")))
+    and (t.path.startswith("/discovery/item/") or
+         t.path.startswith("/explore/"))
+):
+    print(target)
+else:
+    print(original)
+PYREDNOTE
+)
+                fi
+                arg="$resolved"
+            fi
+        fi
+
+        # Normalisasi domain RedNote untuk extractor yt-dlp.
+        if [[ "$arg" =~ ^https?://([^/]+\.)?rednote\.com/(discovery/item|explore)/ ]]; then
+            arg="${arg/rednote.com/xiaohongshu.com}"
+        fi
+
+        normalized_args+=("$arg")
+    done
+
+    # Fork khusus Douyin.
+    for arg in "${normalized_args[@]}"; do
+        if [[ "$arg" =~ ^https?://([[:alnum:]-]+\.)*(ies)?douyin\.com(/|$) ]]; then
+            if [[ -d "$HOME/yt-dlp-douyin-fix/yt_dlp" ]]; then
+                PYTHONPATH="$HOME/yt-dlp-douyin-fix${PYTHONPATH:+:$PYTHONPATH}" \
+                    python -m yt_dlp "${normalized_args[@]}"
+                return $?
+            else
+                echo "ERROR: Fork yt-dlp Douyin tidak ditemukan." >&2
+                return 127
+            fi
+        fi
+    done
+
+    # YouTube: pertahankan player-client visionos.
+    for arg in "${normalized_args[@]}"; do
+        if [[ "$arg" =~ ^https?://([^/]+\.)*(youtube\.com|youtu\.be|youtube-nocookie\.com)(/|$) ]]; then
+            is_youtube=1
+            break
+        fi
+    done
+
+    if [ "$is_youtube" -eq 1 ]; then
+        youtube_args=(--extractor-args "youtube:player-client=visionos")
+    fi
+
+    if [[ -s "$HOME/cookies.txt" ]]; then
+        final_args=(--cookies "$HOME/cookies.txt")
+    fi
+
+    final_args+=("${youtube_args[@]}" "${normalized_args[@]}")
+
+    if [ "$is_youtube" -eq 1 ]; then
+        bgutil_ytdlp_fallback "${final_args[@]}"
+    else
+        command yt-dlp "${final_args[@]}"
+    fi
+}
+update_ytdlp
+
+mkdir -p "$OUT" || exit 1
+
+WAKELOCK=0
+ACTIVE_TMP=""
+PICKER_TMP_DIR=""
+
+release_wakelock() {
+    if [ "$WAKELOCK" -eq 1 ]; then
+        termux-wake-unlock 2>/dev/null || true
+        WAKELOCK=0
+    fi
+}
+
+cleanup() {
+    bgutil_cleanup
+    release_wakelock
+
+    if [ -n "$ACTIVE_TMP" ]; then
+        rm -f "$ACTIVE_TMP"
+        ACTIVE_TMP=""
+    fi
+
+    if [ -n "$PICKER_TMP_DIR" ]; then
+        rm -rf "$PICKER_TMP_DIR"
+        PICKER_TMP_DIR=""
+    fi
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+safe_name() {
+    local name="$1"
+
+    name=$(printf '%s' "$name" |
+        tr '/\\:*?"<>|' '_' |
+        sed 's/^[. ]*//; s/[. ]*$//')
+
+    name="${name:0:180}"
+
+    case "$name" in
+        ""|"."|"..") return 1 ;;
+    esac
+
+    printf '%s' "$name"
+}
+
+is_hls() {
+    printf '%s' "$1" | grep -Eqi '\.m3u8([?#]|$)'
+}
+
+is_adobe_s3() {
+    python - "$1" <<'PYADOBE'
+import sys
+from urllib.parse import urlsplit
+host = (urlsplit(sys.argv[1]).hostname or "").lower()
+sys.exit(0 if host == "phonos-recordings-production.s3.amazonaws.com" else 1)
+PYADOBE
+}
+
+# Deteksi file unduhan langsung berdasarkan ekstensi PATH URL (query token diabaikan).
+is_direct_file() {
+    python - "$1" <<'PYDIRECT'
+import sys
+from urllib.parse import urlsplit, unquote
+path = unquote(urlsplit(sys.argv[1]).path).lower()
+ext = path.rsplit(".", 1)[-1] if "." in path.rsplit("/", 1)[-1] else ""
+allowed = {
+    "iso", "zip", "7z", "exe", "msi", "img", "wim", "esd", "cab",
+    "rar", "gz", "xz", "tar", "bz2", "zst", "deb", "apk", "dmg",
+    "pkg", "bin", "ova", "vhd", "vhdx", "qcow2", "torrent"
+}
+sys.exit(0 if ext in allowed else 1)
+PYDIRECT
+}
+
+# Tentukan nama file dari URL, tanpa membawa query string bertoken.
+direct_filename() {
+    local url="$1"
+    local headers
+    headers=$(mktemp) || return 1
+
+    if command -v curl >/dev/null 2>&1; then
+        curl -sS -L --range 0-0 --max-time 25 \
+            -D "$headers" -o /dev/null "$url" 2>/dev/null || true
+    fi
+
+    python - "$url" "$headers" <<'PYNAME'
+import os, sys, re
+from urllib.parse import urlsplit, unquote, unquote_to_bytes
+
+url, header_file = sys.argv[1:3]
+name = ""
+
+try:
+    raw = open(header_file, "r", errors="replace").read()
+    blocks = re.split(r"\r?\n\r?\n", raw)
+    for block in reversed(blocks):
+        matches = re.findall(r'(?im)^content-disposition:\s*(.+)$', block)
+        if matches:
+            value = matches[-1]
+            m = re.search(r"filename\*\s*=\s*(?:UTF-8'')?([^;]+)", value, re.I)
+            if m:
+                name = unquote(m.group(1).strip().strip('"'))
+            else:
+                m = re.search(r'filename\s*=\s*"([^"]+)"', value, re.I)
+                if not m:
+                    m = re.search(r'filename\s*=\s*([^;]+)', value, re.I)
+                if m:
+                    name = m.group(1).strip().strip('"')
+            if name:
+                break
+except OSError:
+    pass
+
+if not name:
+    name = os.path.basename(unquote(urlsplit(url).path))
+
+name = name.replace("\\", "/").split("/")[-1]
+print(name)
+PYNAME
+
+    rm -f "$headers"
+}
+
+download_direct_file() {
+    local url="$1"
+    local filename target expected algo hashlen result hash_value
+    local aria_checksum=""
+    local -a args=()
+
+    echo
+    echo "=== Unduhan file langsung (aria2c) ==="
+
+    if ! command -v aria2c >/dev/null 2>&1; then
+        echo "aria2c belum terpasang."
+        read -r -p "Pasang aria2 sekarang? [Y/n]: " answer </dev/tty || answer=n
+        case "$answer" in
+            ''|[Yy]*)
+                pkg install -y aria2 || {
+                    echo "Gagal memasang aria2."
+                    return 1
+                }
+                ;;
+            *)
+                echo "Unduhan file langsung dibatalkan."
+                return 1
+                ;;
+        esac
+    fi
+
+    filename=$(direct_filename "$url")
+    filename=$(safe_name "$filename")
+    if [ -z "$filename" ]; then
+        read -r -p "Nama file tujuan: " filename </dev/tty || return 1
+        filename=$(safe_name "$filename")
+    fi
+    [ -n "$filename" ] || {
+        echo "Nama file tidak valid."
+        return 1
+    }
+
+    target="$DEST/$filename"
+
+    # File yang sudah selesai tidak ditimpa. File parsial dengan control file
+    # aria2 tetap dipakai agar bisa dilanjutkan.
+    if [ -e "$target" ] && [ ! -e "$target.aria2" ]; then
+        echo "File sudah ada: $target"
+        read -r -p "Masukkan nama file baru (termasuk ekstensi): " filename </dev/tty ||
+            return 1
+        filename=$(safe_name "$filename")
+        [ -n "$filename" ] || return 1
+        target="$DEST/$filename"
+        [ ! -e "$target" ] || {
+            echo "Nama file baru juga sudah ada."
+            return 1
+        }
+    fi
+
+    echo
+    echo "Koneksi paralel: default 8 (maksimum 16 dapat diatur di konfigurasi)."
+    echo "Resume: aktif. File parsial tidak dihapus jika koneksi terputus."
+    echo
+    echo "Opsional: tempel checksum resmi untuk verifikasi otomatis."
+    echo "Mendukung SHA-256/512/384/224, SHA-1, dan MD5."
+    read -r -p "Checksum (kosongkan jika tidak tersedia): " expected </dev/tty ||
+        expected=""
+
+    expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f' | tr -d '[:space:]')
+    if [ -n "$expected" ]; then
+        hashlen=${#expected}
+        case "$hashlen" in
+            64) algo="sha256"; aria_checksum="sha-256" ;;
+            128) algo="sha512"; aria_checksum="sha-512" ;;
+            96) algo="sha384"; aria_checksum="sha-384" ;;
+            56) algo="sha224"; aria_checksum="" ;;
+            40) algo="sha1"; aria_checksum="sha-1" ;;
+            32) algo="md5"; aria_checksum="md5" ;;
+            *)
+                echo "Panjang checksum tidak dikenali. Unduhan dibatalkan."
+                return 1
+                ;;
+        esac
+        if ! [[ "$expected" =~ ^[0-9a-f]+$ ]]; then
+            echo "Checksum harus berupa karakter heksadesimal."
+            return 1
+        fi
+        echo "Algoritma terdeteksi: $algo"
+    else
+        algo="sha256"
+        echo "Tidak ada checksum pembanding; SHA-256 lokal akan dihitung setelah unduhan."
+    fi
+
+    args=(
+        --continue=true
+        --allow-overwrite=false
+        --auto-file-renaming=false
+        --file-allocation=none
+        --max-connection-per-server=8
+        --split=8
+        --min-split-size=8M
+        --max-tries=10
+        --retry-wait=5
+        --connect-timeout=30
+        --timeout=60
+        --summary-interval=1
+        --console-log-level=notice
+        --dir="$DEST"
+        --out="$filename"
+    )
+
+    if [ -n "$aria_checksum" ]; then
+        args+=(--checksum="$aria_checksum=$expected" --check-integrity=true)
+        echo "Verifikasi checksum juga diaktifkan di aria2."
+    fi
+
+    echo
+    echo "Mengunduh: $filename"
+    aria2c "${args[@]}" "$url"
+    result=$?
+
+    if [ "$result" -ne 0 ]; then
+        echo
+        echo "Unduhan gagal/terputus (kode aria2: $result)."
+        echo "File parsial dan data resume dipertahankan."
+        echo "Jalankan kembali URL yang sama untuk melanjutkan."
+        # Jangan menghitung checksum file yang belum selesai.
+        return "$result"
+    fi
+
+    if [ ! -f "$target" ]; then
+        echo "File hasil tidak ditemukan: $target"
+        return 1
+    fi
+
+    echo
+    echo "Menghitung $algo..."
+    hash_value=$(python - "$target" "$algo" <<'PYHASH'
+import hashlib, sys
+path, algo = sys.argv[1:3]
+h = hashlib.new(algo)
+with open(path, "rb") as f:
+    for block in iter(lambda: f.read(8 * 1024 * 1024), b""):
+        h.update(block)
+print(h.hexdigest())
+PYHASH
+) || {
+        echo "Gagal menghitung checksum."
+        return 1
+    }
+
+    echo "$algo: $hash_value"
+
+    if [ -n "$expected" ]; then
+        if [ "$hash_value" = "$expected" ]; then
+            echo "CHECKSUM: PASS — file cocok dengan checksum pembanding."
+        else
+            echo "CHECKSUM: FAIL — checksum tidak cocok!"
+            echo "Jangan gunakan file ini sebelum diperiksa ulang."
+            return 2
+        fi
+    else
+        printf '%s  %s\n' "$hash_value" "$filename" > "$target.sha256"
+        echo "CHECKSUM: HASH ONLY — belum diverifikasi terhadap sumber resmi."
+        echo "Hash SHA-256 disimpan: $target.sha256"
+    fi
+
+    echo
+    echo "Selesai: $target"
+    return "$result"
+}
+
+strip_sub_lang() {
+    local video="$1"
+    local base sub
+
+    base="${video%.*}"
+
+    for sub in "$base".id.srt "$base".id-*.srt "$base".in.srt; do
+        [ -f "$sub" ] || continue
+
+        if [ ! -e "$base.srt" ]; then
+            mv "$sub" "$base.srt" 2>/dev/null || continue
+            echo "Subtitle: $(basename "$base.srt")"
+        fi
+        break
+    done
+
+    rm -f "$base".id-*.srt "$base".in.srt
+}
+
+# Membuat selector dari metadata JSON yt-dlp.
+# Resolusi diurutkan berdasarkan sisi terpendek, bukan tinggi saja.
+build_format_selector() {
+    local cap="$1"
+    local metadata="$2"
+
+    FMT=$(python - "$metadata" "$cap" <<'PY'
+import json
+import sys
+
+metadata_path, cap_text = sys.argv[1:3]
+cap = int(cap_text)
+
+with open(metadata_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+formats = data.get("formats") or []
+
+is_youtube = "youtube" in str(data.get("extractor_key") or "").lower()
+is_facebook = "facebook" in str(data.get("extractor_key") or "").lower()
+
+# YouTube: DASH tidak dipakai karena dapat menghasilkan HTTP 403.
+if is_youtube:
+    formats = [
+        f for f in formats
+        if f.get("protocol") == "m3u8_native"
+    ]
+
+# Khusus Douyin: hindari download_addr yang ber-watermark.
+if data.get("extractor_key") == "Douyin":
+    if cap > 1080:
+        douyin_codecs = [
+            "av01", "vp09", "vp9",
+            "h264", "avc1", "h265", "hev1",
+            "hvc1", "bytevc1"
+        ]
+    else:
+        douyin_codecs = [
+            "h264", "avc1", "h265", "hev1",
+            "hvc1", "bytevc1", "vp09", "vp9", "av01"
+        ]
+
+    clean_formats = []
+
+    for fmt in formats:
+        fid = str(fmt.get("format_id") or "")
+        note = str(fmt.get("format_note") or "").lower()
+        codec = str(fmt.get("vcodec") or "").lower()
+        w, h = fmt.get("width"), fmt.get("height")
+
+        if not fid or not codec or codec == "none":
+            continue
+        if "watermarked" in note or fid.startswith("download_addr"):
+            continue
+        if not all(c.isalnum() or c in "._-" for c in fid):
+            continue
+        if not isinstance(w, int) or not isinstance(h, int):
+            continue
+        if min(w, h) > cap:
+            continue
+
+        clean_formats.append(fmt)
+
+    dimensions = sorted(
+        {(f["width"], f["height"]) for f in clean_formats},
+        key=lambda d: (min(d), max(d), d[0] * d[1]),
+        reverse=True
+    )
+
+    selectors = []
+
+    for w, h in dimensions:
+        matching = [
+            f for f in clean_formats
+            if f.get("width") == w and f.get("height") == h
+        ]
+
+        for prefix in douyin_codecs:
+            codec_matches = [
+                f for f in matching
+                if str(f.get("vcodec", "")).lower().startswith(prefix)
+            ]
+
+            codec_matches.sort(
+                key=lambda f: (
+                    f.get("tbr") or 0,
+                    f.get("filesize") or f.get("filesize_approx") or 0
+                ),
+                reverse=True
+            )
+
+            for fmt in codec_matches:
+                fid = fmt["format_id"]
+                selectors.append(f"b[format_id={fid}]")
+
+    if selectors:
+        print("/".join(dict.fromkeys(selectors)))
+        sys.exit(0)
+
+    print("Douyin: format playback tanpa watermark tidak ditemukan.",
+          file=sys.stderr)
+    sys.exit(2)
+
+
+# Khusus TikTok: resolusi tertinggi lebih dahulu,
+# kemudian prioritas codec mengikuti aturan mediadl.
+is_tiktok = "tiktok" in str(data.get("extractor_key") or "").lower()
+
+if is_tiktok:
+    dimensions = sorted(
+        {
+            (f["width"], f["height"])
+            for f in formats
+            if isinstance(f.get("width"), int)
+            and isinstance(f.get("height"), int)
+            and min(f["width"], f["height"]) <= cap
+        },
+        key=lambda d: (min(d), max(d), d[0] * d[1]),
+        reverse=True
+    )
+
+    selectors = []
+
+    for w, h in dimensions:
+        matching = [
+            f for f in formats
+            if f.get("width") == w
+            and f.get("height") == h
+            and f.get("vcodec")
+            and f.get("vcodec") != "none"
+        ]
+
+        if min(w, h) > 1080:
+            priorities = ("av01", "vp09", "vp9", "h264", "h265")
+        else:
+            priorities = ("h264", "h265", "vp09", "vp9", "av01")
+
+        for prefix in priorities:
+            codec_matches = [
+                f for f in matching
+                if str(f.get("vcodec") or "").lower().startswith(prefix)
+            ]
+
+            codec_matches.sort(
+                key=lambda f: (
+                    f.get("tbr") or 0,
+                    f.get("filesize") or f.get("filesize_approx") or 0
+                ),
+                reverse=True
+            )
+
+            for fmt in codec_matches:
+                fid = str(fmt.get("format_id") or "")
+                if fid and all(c.isalnum() or c in "._-" for c in fid):
+                    selectors.append(f"b[format_id={fid}]")
+
+    if selectors:
+        print("/".join(dict.fromkeys(selectors)))
+        sys.exit(0)
+
+def codec_order(short_side):
+    if short_side > 1080:
+        return [
+            "av01", "vp09", "vp9",
+            "avc1", "hev1", "hvc1", "dvhe", "dvh1"
+        ]
+
+    return [
+        "avc1", "hev1", "hvc1", "dvhe", "dvh1",
+        "vp09", "vp9", "av01"
+    ]
+
+known_prefixes = (
+    "av01", "vp09", "vp9", "avc1",
+    "hev1", "hvc1", "dvhe", "dvh1"
+)
+
+dimensions = set()
+
+for fmt in formats:
+    w, h = fmt.get("width"), fmt.get("height")
+
+    if not isinstance(w, int) or not isinstance(h, int):
+        continue
+
+    if min(w, h) <= cap:
+        dimensions.add((w, h))
+
+dimensions = sorted(
+    dimensions,
+    key=lambda d: (min(d), max(d), d[0] * d[1]),
+    reverse=True
+)
+
+groups = []
+
+for w, h in dimensions:
+    matching = [
+        fmt for fmt in formats
+        if fmt.get("width") == w
+        and fmt.get("height") == h
+        and fmt.get("vcodec")
+        and fmt.get("vcodec") != "none"
+    ]
+
+    for prefix in codec_order(min(w, h)):
+        if not any(
+            str(fmt.get("vcodec", "")).startswith(prefix)
+            for fmt in matching
+        ):
+            continue
+
+        if is_youtube:
+            groups.append(
+                f"bv[protocol=m3u8_native][width={w}][height={h}]"
+                f"[vcodec^={prefix}]+ba[protocol=m3u8_native]/"
+                f"b[protocol=m3u8_native][width={w}][height={h}]"
+                f"[vcodec^={prefix}]"
+            )
+        else:
+            groups.append(
+                f"bv[width={w}][height={h}][vcodec^={prefix}]+ba/"
+                f"b[width={w}][height={h}][vcodec^={prefix}]"
+            )
+
+    # Fallback codec lain, jika tersedia.
+    for fmt in matching:
+        codec = str(fmt.get("vcodec", ""))
+        fid = fmt.get("format_id")
+
+        if not fid or codec.startswith(known_prefixes):
+            continue
+
+        fid = str(fid)
+
+        if not all(c.isalnum() or c in "._-" for c in fid):
+            continue
+
+        if is_youtube:
+            groups.append(
+                f"bv[protocol=m3u8_native][format_id={fid}]"
+                f"+ba[protocol=m3u8_native]/"
+                f"b[protocol=m3u8_native][format_id={fid}]"
+            )
+        else:
+            groups.append(
+                f"bv[format_id={fid}]+ba/b[format_id={fid}]"
+            )
+
+# Facebook: alias progressive HD/SD tidak memiliki metadata resolusi
+# maupun codec, sehingga tidak boleh dibuang oleh filter dimensi.
+# Letakkan setelah seluruh kandidat DASH agar kualitas lebih tinggi
+# tetap diprioritaskan.
+if is_facebook:
+    available_ids = {
+        str(fmt.get("format_id") or "")
+        for fmt in formats
+    }
+
+    if "hd" in available_ids:
+        groups.append("hd")
+
+    if "sd" in available_ids:
+        groups.append("sd")
+
+if not groups:
+    sys.exit(2)
+
+print("/".join(dict.fromkeys(groups)))
+PY
+)
+}
+
+# Periksa metadata sekali, lalu pilih format dan jenis subtitle.
+choose_format() {
+    local url="$1"
+    local ref="$2"
+    local metadata choice cap h fallback_fmt is_youtube=0
+    local probe_status sub_kind
+    local -a opts=()
+
+    fallback_fmt="$FMT_DEFAULT"
+
+    if [[ "$url" =~ ^https?://([^/]+\.)?(youtube\.com|youtu\.be|youtube-nocookie\.com)(/|$) ]]; then
+        is_youtube=1
+        fallback_fmt='bv[protocol=m3u8_native]+ba[protocol=m3u8_native]/b[protocol=m3u8_native]'
+    fi
+
+    FMT="$fallback_fmt"
+
+    SUB_ARGS=(
+        --sub-langs "id.*,in"
+        --sub-format "srt/vtt/best"
+        --convert-subs srt
+        --sleep-subtitles 2
+    )
+
+    metadata=$(mktemp) || return 1
+
+    echo
+    echo "Memeriksa resolusi, codec, dan subtitle..."
+
+    local -a probe=(
+        --impersonate chrome
+        --no-playlist
+        --no-warnings
+        --dump-single-json
+    )
+
+    [ -n "$ref" ] && probe+=(--referer "$ref")
+
+    if yt-dlp "${probe[@]}" "$url" >"$metadata" 2>/dev/null &&
+       python -c 'import json,sys; json.load(open(sys.argv[1]))' \
+           "$metadata" >/dev/null 2>&1; then
+        probe_status=0
+    else
+        probe_status=1
+    fi
+
+    if [ "$probe_status" -ne 0 ]; then
+        rm -f "$metadata"
+        echo "Metadata tidak berhasil dibaca."
+        echo "Memakai kualitas terbaik otomatis."
+        echo "Fallback subtitle: manual dan otomatis."
+        SUB_ARGS+=(--write-subs --write-auto-subs)
+        return 0
+    fi
+
+    # Subtitle manual dipilih lebih dahulu.
+    # Subtitle otomatis dipakai jika manual Indonesia tidak tersedia.
+    sub_kind=$(python - "$metadata" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+
+def has_indonesian(collection):
+    if not isinstance(collection, dict):
+        return False
+
+    for lang, entries in collection.items():
+        lang = lang.lower()
+
+        if lang in ("id", "in") or lang.startswith("id-"):
+            if entries:
+                return True
+
+    return False
+
+if has_indonesian(data.get("subtitles")):
+    print("manual")
+elif has_indonesian(data.get("automatic_captions")):
+    print("auto")
+else:
+    print("none")
+PY
+)
+
+    case "$sub_kind" in
+        manual)
+            SUB_ARGS+=(--write-subs)
+            echo "Subtitle: manual Indonesia."
+            ;;
+        auto)
+            SUB_ARGS+=(--write-auto-subs)
+            echo "Subtitle: otomatis Indonesia."
+            ;;
+        *)
+            echo "Subtitle Indonesia tidak terdeteksi."
+            ;;
+    esac
+
+    # Kumpulkan semua sisi terpendek yang tersedia.
+    local sides
+
+    sides=$(python - "$metadata" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+
+sides = set()
+
+for fmt in data.get("formats") or []:
+    w, h = fmt.get("width"), fmt.get("height")
+
+    if isinstance(w, int) and isinstance(h, int):
+        sides.add(min(w, h))
+
+for side in sorted(sides, reverse=True):
+    print(side)
+PY
+)
+
+    if [ -z "$sides" ]; then
+        rm -f "$metadata"
+        echo "Dimensi video tidak tersedia."
+        echo "Memakai kualitas terbaik otomatis."
+        return 0
+    fi
+
+    while IFS= read -r h; do
+        [[ "$h" =~ ^[0-9]+$ ]] && opts+=("$h")
+    done <<< "$sides"
+
+    if [ "${#opts[@]}" -eq 0 ]; then
+        rm -f "$metadata"
+        return 0
+    fi
+
+    local has_over_1080=0
+
+    for h in "${opts[@]}"; do
+        if [ "$h" -gt 1080 ]; then
+            has_over_1080=1
+            break
+        fi
+    done
+
+    # Tidak ada opsi di atas 1080: pilih resolusi tertinggi yang ada.
+    if [ "$has_over_1080" -eq 0 ]; then
+        cap="${opts[0]}"
+
+        build_format_selector "$cap" "$metadata"
+        local build_status=$?
+
+        rm -f "$metadata"
+
+        if [ "$build_status" -ne 0 ] || [ -z "$FMT" ]; then
+            FMT="$fallback_fmt"
+            echo "Selector gagal dibuat; memakai kualitas terbaik otomatis."
+        else
+            echo "Batas sisi terpendek: ${cap}px."
+            echo "Prioritas codec: H.264 > H.265 > VP9 > AV1."
+        fi
+
+        return 0
+    fi
+
+    echo
+    echo "Pilih batas sisi terpendek:"
+    echo "  0) Resolusi terbaik yang tersedia"
+
+    local i=1
+
+    for h in "${opts[@]}"; do
+        printf '  %d) Maksimal %s px\n' "$i" "$h"
+        i=$((i + 1))
+    done
+
+    local default_choice=0 idx
+
+    # Cari nomor menu untuk resolusi 1080p.
+    for ((idx=0; idx<${#opts[@]}; idx++)); do
+        if [[ "${opts[$idx]}" == "1080" ]]; then
+            default_choice=$((idx + 1))
+            break
+        fi
+    done
+
+    echo
+    if ! read -r -t 5 -p "Pilihan [0-${#opts[@]}] (Enter/timeout = ${default_choice}): " choice </dev/tty; then
+        choice=""
+        echo
+        echo "Waktu habis; memakai default."
+    fi
+
+    case "$choice" in
+        '')
+            if [ "$default_choice" -gt 0 ]; then
+                cap="${opts[$((default_choice - 1))]}"
+            else
+                cap="${opts[0]}"
+            fi
+            ;;
+        0)
+            cap="${opts[0]}"
+            ;;
+        *[!0-9]*)
+            cap=""
+            ;;
+        *)
+            if [ "$choice" -ge 1 ] &&
+               [ "$choice" -le "${#opts[@]}" ]; then
+                cap="${opts[$((choice - 1))]}"
+            else
+                cap=""
+            fi
+            ;;
+    esac
+
+    if [ -z "$cap" ]; then
+        FMT="$fallback_fmt"
+        echo "Pilihan tidak valid; memakai kualitas terbaik otomatis."
+        rm -f "$metadata"
+        return 0
+    fi
+
+    build_format_selector "$cap" "$metadata"
+    local build_status=$?
+
+    rm -f "$metadata"
+
+    if [ "$build_status" -ne 0 ] || [ -z "$FMT" ]; then
+        FMT="$fallback_fmt"
+        echo "Selector gagal dibuat; memakai kualitas terbaik otomatis."
+        return 0
+    fi
+
+    echo "Batas sisi terpendek: ${cap}px."
+
+    if [ "$cap" -gt 1080 ]; then
+        echo "Prioritas codec: AV1 > VP9 > H.264 > H.265."
+    else
+        echo "Prioritas codec: H.264 > H.265 > VP9 > AV1."
+    fi
+}
+
+download_hls() {
+    local url="$1"
+    local filename ref target origin
+
+    echo
+    echo "=== Unduhan M3U8 ==="
+
+    read -r -p "Nama file tanpa ekstensi: " filename
+    filename=$(safe_name "$filename")
+
+    if [ -z "$filename" ]; then
+        echo "Nama file tidak valid."
+        return 1
+    fi
+
+    read -r -p "Referer (kosongkan jika tidak perlu): " ref
+
+    target="$DEST/$filename"
+
+    if [ -e "$target.mp4" ]; then
+        echo "File sudah ada: $target.mp4"
+        read -r -p "Gunakan nama lain. Masukkan nama baru: " filename
+        filename=$(safe_name "$filename")
+
+        [ -n "$filename" ] || return 1
+        target="$DEST/$filename"
+    fi
+
+    # BILIBILI: resolve shortlink dan normalisasi URL.
+    if [[ "$url" =~ ^https?://(www\.)?b23\.tv/ ]]; then
+        echo "Shortlink Bilibili terdeteksi."
+
+        resolved=$(curl -fsSL --max-time 30 \
+            -o /dev/null -w '%{url_effective}' "$url" 2>/dev/null)
+
+        if [[ "$resolved" =~ bilibili\.com/ ]]; then
+            url="$resolved"
+        else
+            echo "Gagal menyelesaikan shortlink Bilibili."
+            return 1
+        fi
+    fi
+
+    if [[ "$url" =~ bilibili\.com/ ]]; then
+        if [[ "$url" =~ /id/video/(BV[[:alnum:]]+) ]]; then
+            bvid="${BASH_REMATCH[1]}"
+            url="https://www.bilibili.com/video/$bvid/"
+            echo "Bilibili URL dinormalisasi: $bvid"
+        elif [[ "$url" =~ /video/(BV[[:alnum:]]+) ]]; then
+            bvid="${BASH_REMATCH[1]}"
+            url="https://www.bilibili.com/video/$bvid/"
+            echo "Bilibili URL terdeteksi: $bvid"
+        fi
+    fi
+
+    choose_format "$url" "$ref"
+
+    echo
+    echo "Memulai unduhan dengan dukungan resume..."
+    echo "File sementara akan dipertahankan jika gagal."
+
+    local -a args=(
+        --continue
+        --no-overwrites
+        --no-playlist
+        --impersonate chrome
+        --retries 10
+        --fragment-retries 10
+        -N 4
+        --retry-sleep "fragment:exp=1:20"
+        -f "$FMT"
+        --remux-video mp4
+        "${SUB_ARGS[@]}"
+        -o "$target.%(ext)s"
+    )
+
+    if [ -n "$ref" ]; then
+        args+=(--referer "$ref")
+
+        origin=$(printf '%s' "$ref" |
+            sed -nE 's#^(https?://[^/]+).*#\1#p')
+
+        if [ -n "$origin" ]; then
+            args+=(--add-header "Origin:$origin")
+        fi
+    fi
+
+    yt-dlp "${args[@]}" "$url" </dev/null
+    local result=$?
+
+    if [ "$result" -ne 0 ]; then
+        echo
+        echo "Unduhan gagal atau terputus."
+        echo "Jangan hapus file sementara."
+        echo "Jalankan kembali URL yang sama untuk mencoba melanjutkan."
+        echo "Jika error 403, isi Referer dengan halaman asal video."
+        return "$result"
+    fi
+
+    if [ -f "$target.mp4" ]; then
+        strip_sub_lang "$target.mp4"
+        echo
+        echo "Memeriksa file hasil..."
+
+        if ffprobe -v error \
+            -show_entries format=duration \
+            -of default=noprint_wrappers=1:nokey=1 \
+            "$target.mp4" >/dev/null 2>&1; then
+            echo "Selesai: $target.mp4"
+        else
+            echo "File MP4 belum lolos pemeriksaan."
+        fi
+    else
+        echo "Unduhan selesai, tetapi nama/format hasil berbeda."
+        echo "Periksa folder: $OUT"
+    fi
+}
+
+
+download_shopee_video() {
+    local input_url="$1"
+    local page_url html meta clean_url caption base target part
+    local status duration counter=1
+
+
+    html=$(mktemp "$HOME/.shopee-video-html.XXXXXX") || return 1
+    meta=$(mktemp "$HOME/.shopee-video-meta.XXXXXX") || {
+        rm -f "$html"
+        return 1
+    }
+
+    page_url=$(curl -LsS --fail \
+        --connect-timeout 20 --max-time 90 \
+        -A "$UA" -o /dev/null -w '%{url_effective}' \
+        "$input_url") || {
+        echo "Gagal mengikuti tautan Shopee."
+        rm -f "$html" "$meta"
+        return 1
+    }
+
+    if [[ "$page_url" != *"/share-video/"* ]]; then
+        echo "Tautan bukan halaman Shopee Video."
+        echo "URL: $page_url"
+        rm -f "$html" "$meta"
+        return 1
+    fi
+
+    echo "Halaman: $page_url"
+
+    if ! curl -LsS --fail-with-body \
+        --connect-timeout 20 --max-time 90 \
+        -A "$UA" -e "https://shopee.co.id/" \
+        -o "$html" "$page_url"; then
+        echo "Gagal mengambil halaman video."
+        rm -f "$html" "$meta"
+        return 1
+    fi
+
+    python - "$html" > "$meta" <<'PYMETA'
+import json
+import re
+import sys
+from pathlib import Path
+
+html = Path(sys.argv[1]).read_text(
+    encoding="utf-8", errors="replace"
+)
+
+m = re.search(
+    r'<script[^>]*id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+    html, re.S
+)
+
+if not m:
+    sys.exit("Metadata __NEXT_DATA__ tidak ditemukan.")
+
+try:
+    data = json.loads(m.group(1))
+    video = (
+        data.get("props", {})
+            .get("pageProps", {})
+            .get("mediaInfo", {})
+            .get("video", {})
+    )
+except Exception as e:
+    sys.exit(f"Gagal membaca metadata: {e}")
+
+watermark_url = video.get("watermarkVideoUrl", "")
+caption = video.get("caption", "Shopee Video")
+
+if not isinstance(watermark_url, str):
+    sys.exit("URL video tidak valid.")
+
+# Pola alternatif ini hanya berdasarkan pola URL yang sudah diuji.
+clean_url, count = re.subn(
+    r'\.\d+\.\d+\.mp4$',
+    '.mp4',
+    watermark_url
+)
+
+if count != 1 or clean_url == watermark_url:
+    sys.exit("Pola URL alternatif tidak dikenali.")
+
+caption = re.sub(r'[\r\n\t]+', ' ', str(caption))
+caption = re.sub(r'\s+', ' ', caption).strip()
+
+print(clean_url)
+print(caption or "Shopee Video")
+PYMETA
+    local result=$?
+
+    if [ "$result" -ne 0 ] || [ ! -s "$meta" ]; then
+        echo "Gagal memperoleh URL alternatif."
+        rm -f "$html" "$meta"
+        return 1
+    fi
+
+    mapfile -t metadata < "$meta"
+    clean_url="${metadata[0]:-}"
+    caption="${metadata[1]:-Shopee Video}"
+
+    rm -f "$html" "$meta"
+
+    if [[ "$clean_url" != https://* ]]; then
+        echo "URL alternatif tidak valid."
+        return 1
+    fi
+
+    echo "Judul: $caption"
+    echo "Memeriksa ketersediaan MP4 alternatif..."
+
+    status=$(curl -sSL \
+        --retry 3 --retry-delay 2 \
+        --connect-timeout 30 --max-time 60 \
+        -o /dev/null \
+        -w '%{http_code}' \
+        -H 'Range: bytes=0-0' \
+        -A "$UA" \
+        -e "$page_url" \
+        "$clean_url") || status=000
+
+    if [[ "$status" != 206 && "$status" != 200 && "$status" != 000 ]]; then
+        echo "Server menolak akses MP4. HTTP: $status"
+        return 1
+    fi
+
+    if [[ "$status" == 000 ]]; then
+        echo "Peringatan: pemeriksaan koneksi gagal."
+        echo "Tetap mencoba unduhan MP4 sebenarnya..."
+    fi
+
+    base=$(safe_name "$caption")
+    base="${base:0:100}"
+    [ -n "$base" ] || base="Shopee Video"
+
+    target="$DEST/$base.mp4"
+    while [ -e "$target" ]; do
+        target="$DEST/${base}_$counter.mp4"
+        counter=$((counter + 1))
+    done
+
+    part=$(mktemp "$DEST/.shopee-video.XXXXXX") || return 1
+
+    echo "Mengunduh MP4 alternatif..."
+
+    if ! curl -fL --progress-bar \
+        --retry 3 --retry-delay 2 \
+        --connect-timeout 30 --max-time 300 \
+        --continue-at - \
+        -A "$UA" -e "$page_url" \
+        -o "$part" "$clean_url"; then
+        echo "Unduhan gagal."
+        rm -f "$part"
+        return 1
+    fi
+
+    duration=$(ffprobe -v error \
+        -show_entries format=duration \
+        -of default=noprint_wrappers=1:nokey=1 \
+        "$part" 2>/dev/null)
+
+    if [ ! -s "$part" ] ||
+       ! [[ "$duration" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        echo "File tidak lolos pemeriksaan MP4."
+        rm -f "$part"
+        return 1
+    fi
+
+    if mv "$part" "$target"; then
+        echo
+        echo "Berhasil: $target"
+        echo "Durasi: $duration detik"
+        echo "Ukuran: $(du -h "$target" | awk '{print $1}')"
+        return 0
+    fi
+
+    echo "Gagal memindahkan file ke folder tujuan."
+    rm -f "$part"
+    return 1
+}
+
+
+download_shopee_reviews() {
+    local shop_id="$1"
+    local item_id="$2"
+    local product_title="$3"
+    local api_json list offset page_count idx video_url vid target part
+    local success=0 pages=0
+
+    api_json=$(mktemp "$HOME/.shopee-rating-api.XXXXXX") || return 1
+    list=$(mktemp "$HOME/.shopee-rating-list.XXXXXX") || {
+        rm -f "$api_json"
+        return 1
+    }
+
+    echo
+    echo "=== Unduhan Video Ulasan Pembeli Shopee ==="
+    echo "Shop ID: $shop_id"
+    echo "Item ID: $item_id"
+
+    offset=0
+    idx=0
+
+    while [ "$pages" -lt 100 ]; do
+        echo
+        echo "Mengambil ulasan: offset $offset ..."
+
+        if ! curl -LsS --fail \
+            --connect-timeout 20 --max-time 60 \
+            -G \
+            -A "$UA" \
+            -e "https://shopee.co.id/" \
+            -H 'Accept: application/json' \
+            -H 'x-api-source: pc' \
+            --data-urlencode "filter=3" \
+            --data-urlencode "flag=1" \
+            --data-urlencode "limit=6" \
+            --data-urlencode "offset=$offset" \
+            --data-urlencode "type=0" \
+            --data-urlencode "exclude_filter=1" \
+            --data-urlencode "filter_size=0" \
+            --data-urlencode "fold_filter=0" \
+            --data-urlencode "relevant_reviews=false" \
+            --data-urlencode "request_source=2" \
+            --data-urlencode "tag_filter=" \
+            --data-urlencode "variation_filters=" \
+            --data-urlencode "need_translation=1" \
+            --data-urlencode "shopid=$shop_id" \
+            --data-urlencode "itemid=$item_id" \
+            --data-urlencode "fe_toggle=[2,3]" \
+            --data-urlencode "preferred_item_shop_id=$shop_id" \
+            --data-urlencode "preferred_item_item_id=$item_id" \
+            --data-urlencode "preferred_item_include_type=1" \
+            -o "$api_json" \
+            "https://shopee.co.id/api/v2/item/get_ratings"; then
+            echo "Gagal mengambil data ulasan dari API Shopee."
+            echo "Respons server (maksimal 800 karakter):"
+            head -c 800 "$api_json"
+            echo
+            break
+        fi
+
+        page_count=$(python - "$api_json" "$list" <<'PYRATING'
+import json, sys
+from pathlib import Path
+
+src, dest = sys.argv[1:3]
+
+try:
+    data = json.loads(Path(src).read_text(encoding="utf-8"))
+except Exception as e:
+    print("JSON API tidak valid:", e, file=sys.stderr)
+    sys.exit(2)
+
+if data.get("error", 0) != 0:
+    print("API Shopee mengembalikan error:", data.get("error"),
+          file=sys.stderr)
+    if data.get("error") == 90309999:
+        print("Shopee meminta verifikasi/CAPTCHA. Proses dihentikan.",
+              file=sys.stderr)
+    sys.exit(3)
+
+ratings = (data.get("data") or {}).get("ratings") or []
+known = set()
+
+path = Path(dest)
+if path.exists():
+    for line in path.read_text(encoding="utf-8").splitlines():
+        fields = line.split("\t")
+        if len(fields) >= 2:
+            known.add(fields[1])
+
+added = 0
+
+with path.open("a", encoding="utf-8") as out:
+    for rating in ratings:
+        if not isinstance(rating, dict):
+            continue
+
+        candidates = []
+
+        videos = rating.get("videos") or []
+        for video in videos:
+            if isinstance(video, dict):
+                candidates.append(video)
+
+        if not candidates:
+            for media in rating.get("medias") or []:
+                if isinstance(media, dict):
+                    video = media.get("video")
+                    if isinstance(video, dict):
+                        candidates.append(video)
+
+        for video in candidates:
+            url = video.get("url")
+            if not isinstance(url, str) or not url.startswith("https://"):
+                continue
+            if ".mp4" not in url.lower() or url in known:
+                continue
+
+            vid = str(video.get("id") or url.rsplit("/", 1)[-1])
+            width = video.get("width") or 0
+            height = video.get("height") or 0
+
+            out.write(f"{vid}\t{url}\t{width}\t{height}\n")
+            known.add(url)
+            added += 1
+
+print(len(ratings))
+PYRATING
+        ) || {
+            echo "Tidak dapat memproses respons API."
+            break
+        }
+
+        pages=$((pages + 1))
+        echo "Ulasan pada halaman ini: $page_count"
+
+        [ "$page_count" -ge 6 ] || break
+        offset=$((offset + 6))
+    done
+
+    if [ ! -s "$list" ]; then
+        echo "Tidak ditemukan video ulasan."
+        rm -f "$api_json" "$list"
+        return 1
+    fi
+
+    echo
+    echo "Memulai unduhan video ulasan..."
+
+    while IFS=$'\t' read -r vid video_url width height; do
+        [ -n "$video_url" ] || continue
+        idx=$((idx + 1))
+
+        target="$DEST/${product_title}_review_$(printf '%02d' "$idx").mp4"
+
+        if [ -f "$target" ] &&
+           ffprobe -v error "$target" >/dev/null 2>&1; then
+            echo "Sudah ada, dilewati: $(basename "$target")"
+            success=$((success + 1))
+            continue
+        fi
+
+        part="$target.part"
+
+        echo
+        echo "Ulasan $idx: ${width}x${height}"
+
+        if curl -fLsS \
+            --retry 3 --retry-delay 2 \
+            --connect-timeout 30 \
+            --continue-at - \
+            -A "$UA" \
+            -e "https://shopee.co.id/" \
+            -o "$part" "$video_url"; then
+
+            if ffprobe -v error "$part" >/dev/null 2>&1; then
+                mv "$part" "$target" &&
+                    {
+                        echo "Berhasil: $(basename "$target")"
+                        success=$((success + 1))
+                    }
+            else
+                echo "File tidak lolos pemeriksaan MP4."
+            fi
+        else
+            echo "Unduhan gagal: $video_url"
+        fi
+    done < "$list"
+
+    rm -f "$api_json" "$list"
+
+    echo
+    echo "Video ulasan berhasil: $success"
+    [ "$success" -gt 0 ]
+}
+
+download_shopee_link() {
+    local input_url="$1"
+    local html list page_url product_id product_title
+    local vid video_url width height target part
+    local idx=0 success=0 suffix
+
+    echo
+    echo "=== Unduhan Video Shopee langsung ==="
+    echo "Mengikuti redirect dan membaca video_info_list..."
+
+    html=$(mktemp "$HOME/.shopee-html.XXXXXX") || return 1
+    list=$(mktemp "$HOME/.shopee-list.XXXXXX") || {
+        rm -f "$html"
+        return 1
+    }
+
+    # Tahap 1: ikuti redirect tanpa User-Agent khusus.
+    page_url=$(curl -LsS --fail \
+        --connect-timeout 20 --max-time 90 \
+        -o /dev/null \
+        -w '%{url_effective}' \
+        "$input_url") || {
+        echo "Gagal mengikuti link pendek Shopee."
+        rm -f "$html" "$list"
+        return 1
+    }
+
+    # Shopee Video menggunakan extractor khusus.
+    if [[ "$page_url" == *"/share-video/"* ]]; then
+        rm -f "$html" "$list"
+        download_shopee_video "$page_url"
+        return $?
+    fi
+
+    # Tahap 2: ambil HTML halaman produk.
+    if ! curl -LsS --fail \
+        --connect-timeout 20 --max-time 90 \
+        -A "$UA" \
+        -e "https://shopee.co.id/" \
+        -o "$html" "$page_url"; then
+        echo "Gagal mengambil HTML halaman produk."
+        rm -f "$html" "$list"
+        return 1
+    fi
+
+    product_id=$(printf '%s' "$page_url" |
+        sed -nE 's#.*product/[0-9]+/([0-9]+).*#\1#p')
+
+    [ -n "$product_id" ] || product_id="product"
+
+    # Ambil judul produk dari metadata HTML Shopee.
+    product_title=$(python - "$html" <<'PYTITLE'
+from html.parser import HTMLParser
+import re
+import sys
+
+class ProductTitle(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.og = ""
+        self.title = ""
+        self.in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "meta":
+            prop = (attrs.get("property") or attrs.get("name") or "").lower()
+            if prop == "og:title":
+                self.og = attrs.get("content", "")
+        elif tag == "title":
+            self.in_title = True
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+
+parser = ProductTitle()
+
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    parser.feed(f.read())
+
+name = parser.og or parser.title
+name = name.replace("&amp;", "&").strip()
+name = re.sub(r"\s*\|\s*Shopee Indonesia.*$", "", name, flags=re.I)
+name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", name)
+name = re.sub(r"\s+", " ", name).strip(" .")
+name = name[:100].rstrip(" .")
+
+print(name)
+PYTITLE
+    )
+
+    [ -n "$product_title" ] || product_title="Shopee_${product_id}"
+
+    echo
+    echo "Pilih jenis video Shopee:"
+    echo "1. Video produk (fungsi lama)"
+    echo "2. Video ulasan pembeli"
+    echo "3. Keduanya"
+    read -r -p "Pilihan [1/2/3]: " shopee_mode </dev/tty
+
+    if [[ "$shopee_mode" == "2" || "$shopee_mode" == "3" ]]; then
+        local shop_id="" item_id=""
+
+        if [[ "$page_url" =~ /product/([0-9]+)/([0-9]+) ]]; then
+            shop_id="${BASH_REMATCH[1]}"
+            item_id="${BASH_REMATCH[2]}"
+        elif [[ "$page_url" =~ -i\.([0-9]+)\.([0-9]+)([/?#]|$) ]]; then
+            shop_id="${BASH_REMATCH[1]}"
+            item_id="${BASH_REMATCH[2]}"
+        elif [[ "$input_url" =~ -i\.([0-9]+)\.([0-9]+)([/?#]|$) ]]; then
+            shop_id="${BASH_REMATCH[1]}"
+            item_id="${BASH_REMATCH[2]}"
+        fi
+
+        if [[ -n "$shop_id" && -n "$item_id" ]]; then
+            echo "Shop ID: $shop_id"
+            echo "Item ID: $item_id"
+
+            download_shopee_reviews \
+                "$shop_id" "$item_id" "$product_title"
+            review_status=$?
+        else
+            echo "Shop ID dan Item ID tidak ditemukan pada URL."
+            review_status=1
+        fi
+
+        if [ "$shopee_mode" = "2" ]; then
+            rm -f "$html" "$list"
+            return "$review_status"
+        fi
+    fi
+
+    if [ "$shopee_mode" != "1" ] &&
+       [ "$shopee_mode" != "2" ] &&
+       [ "$shopee_mode" != "3" ]; then
+        echo "Pilihan tidak valid."
+        rm -f "$html" "$list"
+        return 1
+    fi
+
+
+    echo "Halaman: $page_url"
+    echo "Mencari daftar video produk..."
+
+    python - "$html" "$list" <<'PYSHOPEE'
+import json
+import sys
+
+src, dest = sys.argv[1:3]
+
+with open(src, encoding="utf-8") as f:
+    html = f.read()
+
+decoder = json.JSONDecoder()
+found = []
+seen = set()
+pos = 0
+
+while True:
+    key = html.find('"video_info_list"', pos)
+    if key < 0:
+        break
+
+    start = html.find('[', key)
+    pos = key + 16
+
+    if start < 0:
+        continue
+
+    try:
+        videos, _ = decoder.raw_decode(html, start)
+    except Exception:
+        continue
+
+    if not isinstance(videos, list):
+        continue
+
+    for item in videos:
+        if not isinstance(item, dict):
+            continue
+
+        formats = item.get("formats") or []
+        candidates = []
+
+        for fmt in formats:
+            if not isinstance(fmt, dict):
+                continue
+
+            url = fmt.get("url")
+            if not isinstance(url, str):
+                continue
+
+            if not url.startswith("https://"):
+                continue
+
+            if ".mp4" not in url.lower():
+                continue
+
+            w = fmt.get("width") or 0
+            h = fmt.get("height") or 0
+
+            candidates.append((w*h, w, h, url))
+
+        if not candidates:
+            default = item.get("default_format") or {}
+            url = default.get("url", "")
+            if url.startswith("https://") and ".mp4" in url.lower():
+                candidates.append((
+                    0,
+                    default.get("width") or 0,
+                    default.get("height") or 0,
+                    url
+                ))
+
+        if not candidates:
+            continue
+
+        _, w, h, url = max(candidates, key=lambda x: (x[0], x[1], x[2]))
+
+        if url in seen:
+            continue
+
+        seen.add(url)
+        vid = str(item.get("video_id") or "video")
+        found.append((vid, url, w, h))
+
+with open(dest, "w", encoding="utf-8") as f:
+    for vid, url, w, h in found:
+        f.write(f"{vid}\t{url}\t{w}\t{h}\n")
+
+print("Video ditemukan:", len(found))
+for i, (_, _, w, h) in enumerate(found, 1):
+    print(f"  {i}. {w}x{h}")
+PYSHOPEE
+
+    if [ ! -s "$list" ]; then
+        echo "Video MP4 tidak ditemukan di halaman produk."
+        rm -f "$html" "$list"
+        return 1
+    fi
+
+    echo
+    echo "Memulai unduhan MP4..."
+
+    while IFS=$'\t' read -r vid video_url width height; do
+        [ -n "$video_url" ] || continue
+        idx=$((idx + 1))
+
+        target="$DEST/${product_title}_$(printf '%02d' "$idx")_${width}x${height}.mp4"
+
+        if [ -f "$target" ] &&
+           ffprobe -v error "$target" >/dev/null 2>&1; then
+            echo "Sudah ada, dilewati: $(basename "$target")"
+            success=$((success + 1))
+            continue
+        fi
+
+        suffix=1
+        while [ -e "$target" ] || [ -e "$target.part" ]; do
+            target="$DEST/${product_title}_$(printf '%02d' "$idx")_${width}x${height}_$suffix.mp4"
+            suffix=$((suffix + 1))
+        done
+
+        part="$target.part"
+
+        echo
+        echo "Video $idx: ${width}x${height}"
+        echo "URL MP4: $video_url"
+
+        if curl -fLsS -L \
+            --retry 5 --retry-delay 2 \
+            --connect-timeout 30 \
+            --continue-at - \
+            -A "$UA" \
+            -e "$page_url" \
+            -o "$part" "$video_url"; then
+
+            if ffprobe -v error "$part" >/dev/null 2>&1; then
+                if mv "$part" "$target"; then
+                    echo "Berhasil: $(basename "$target")"
+                    success=$((success + 1))
+                fi
+            else
+                echo "File belum lolos pemeriksaan MP4."
+                echo "File sementara dipertahankan: $part"
+            fi
+        else
+            echo "Download gagal. File sementara dipertahankan."
+            echo "Coba jalankan kembali link yang sama."
+        fi
+    done < "$list"
+
+    rm -f "$html" "$list"
+
+    echo
+    echo "Video berhasil: $success"
+
+    [ "$success" -gt 0 ]
+}
+
+download_torrent() {
+    local magnet="$1"
+    local answer result
+
+    echo
+    echo "=== Unduhan BitTorrent ==="
+
+    if ! command -v aria2c >/dev/null 2>&1; then
+        echo "aria2c belum terpasang."
+        read -r -p "Pasang aria2 sekarang? [Y/n]: " answer </dev/tty ||
+            answer=n
+
+        case "$answer" in
+            ''|[Yy]*)
+                pkg install -y aria2 || {
+                    echo "Gagal memasang aria2."
+                    return 1
+                }
+                ;;
+            *)
+                echo "Torrent dilewati. Pasang dengan: pkg install aria2"
+                return 1
+                ;;
+        esac
+    fi
+
+    DEST="$OUT/tevitorrent"
+    mkdir -p "$DEST" || return 1
+    echo "Folder tujuan: $DEST"
+    echo "Resume: aktif | DHT: aktif | Seeding setelah selesai: nonaktif"
+    echo "Catatan: unggahan peer tetap diperlukan selama proses download."
+
+    aria2c \
+        --dir="$DEST" \
+        --continue=true \
+        --allow-overwrite=false \
+        --auto-file-renaming=true \
+        --file-allocation=none \
+        --enable-dht=true \
+        --bt-enable-lpd=true \
+        --bt-save-metadata=true \
+        --seed-time=0 \
+        --max-upload-limit=1K \
+        --summary-interval=1 \
+        "$magnet"
+    result=$?
+
+    if [ "$result" -ne 0 ]; then
+        echo
+        echo "Torrent gagal/terputus."
+        echo "Jalankan kembali magnet yang sama untuk melanjutkan."
+        return "$result"
+    fi
+
+    echo
+    echo "Unduhan torrent selesai."
+}
+
+
+# MEDIADL_DOUYIN_NAMING_V1
+# Membentuk nama file Douyin dari metadata aktual.
+get_douyin_output_base() {
+    local url="$1"
+    local title_mode="${2:-0}"
+    local meta page base
+
+    meta=$(mktemp) || return 1
+    page=$(mktemp) || {
+        rm -f "$meta" "$page"
+        return 1
+    }
+
+    curl -sL --connect-timeout 8 --max-time 25 \
+        -A "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X)" \
+        "$url" -o "$page" 2>/dev/null || :
+
+    if ! yt-dlp --impersonate chrome --no-playlist \
+        --no-warnings --dump-single-json "$url" \
+        > "$meta" 2>/dev/null; then
+        rm -f "$meta" "$page"
+        return 1
+    fi
+
+    base=$(python - "$meta" "$title_mode" "$3" "$page" <<'PYDOUYIN'
+import json
+import re
+import sys
+import math
+from datetime import datetime, timezone, timedelta
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        d = json.load(f)
+
+    title_mode = sys.argv[2]
+
+    def clean(value, fallback, limit=70):
+        value = str(value or "").strip()
+        value = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", value)
+        value = re.sub(r"\s+", "_", value)
+        value = value.strip(" ._")
+        return value[:limit] or fallback
+
+    # 抖音号 (short_id) menjadi identitas utama.
+    html = ""
+    try:
+        with open(sys.argv[4], encoding="utf-8", errors="ignore") as f:
+            html = f.read()
+    except Exception:
+        pass
+
+    def html_field(key):
+        match = re.search(r'"' + re.escape(key) + r'":"([^"]*)"', html)
+        return match.group(1).strip() if match else ""
+
+    account = (
+        html_field("unique_id")
+        or html_field("short_id")
+        or d.get("uploader")
+        or d.get("uploader_id")
+        or ""
+    )
+    account = clean(account, "NoDouyinID")
+
+    ts = d.get("timestamp")
+
+    if isinstance(ts, (int, float)) and math.isfinite(ts):
+        dt = datetime.fromtimestamp(
+            ts, timezone(timedelta(hours=7))
+        )
+        date = dt.strftime("%d%m%Y")
+        clock = dt.strftime("%H%M%S")
+    else:
+        date = "UnknownDate"
+        clock = "UnknownTime"
+
+    video_id = clean(d.get("id"), "UnknownID")
+
+    title_part = ""
+
+    if title_mode in ("1", "2", "3"):
+        if title_mode == "3":
+            title = sys.argv[3] if len(sys.argv) > 3 else ""
+            limit = 70
+        else:
+            title = d.get("title") or ""
+            limit = 60 if title_mode == "1" else 35
+
+        title = clean(title, "", limit)
+
+        if title:
+            title_part = f"_{title}"
+
+    print(
+        f"{account}"
+        f"{title_part}_{date}_{clock}_[{video_id}]"
+    )
+
+except Exception as e:
+    print(f"Metadata error: {e}", file=sys.stderr)
+    sys.exit(1)
+PYDOUYIN
+)
+    local result=$?
+    rm -f "$meta" "$page"
+
+    [ "$result" -eq 0 ] && [ -n "$base" ] || return 1
+    printf '%s\n' "$base"
+}
+
+# MEDIADL_KUAISHOU_NAMING_V1
+# Membentuk nama file dari kwaiId dan metadata video.
+get_kuaishou_output_base() {
+    local url="$1"
+    local title_mode="${2:-0}"
+    local manual_title="${3:-}"
+    local meta page base result
+
+    meta=$(mktemp) || return 1
+    page=$(mktemp) || {
+        rm -f "$meta"
+        return 1
+    }
+
+    if ! yt-dlp --impersonate chrome --no-playlist \
+        --no-warnings --dump-single-json "$url" \
+        > "$meta" 2>/dev/null; then
+        printf '{}\n' > "$meta"
+    fi
+
+    # Ambil HTML dengan retry untuk mengatasi timeout sementara.
+    for attempt in 1 2 3; do
+        if curl -fsSL --connect-timeout 8 --max-time 25 \
+            -A "Mozilla/5.0 (iPhone)" "$url" \
+            -o "$page" 2>/dev/null; then
+            break
+        fi
+        sleep 1
+    done
+
+    base=$(python - "$meta" "$title_mode" "$manual_title" "$page" "$url" <<'PYKUAISHOU'
+import json
+import re
+import sys
+import math
+from datetime import datetime, timezone, timedelta
+
+try:
+    try:
+        with open(sys.argv[1], encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            d = {}
+    except (OSError, ValueError):
+        d = {}
+
+    title_mode = sys.argv[2]
+    manual_title = sys.argv[3]
+
+    with open(sys.argv[4], encoding="utf-8", errors="replace") as f:
+        html = f.read()
+
+    match = re.search(r'"kwaiId"\s*:\s*"([^"]+)"', html)
+    account = match.group(1).strip() if match else ""
+
+    if not account or account.lower() in ("unknown", "null"):
+        match = re.search(r'"userId"\s*:\s*"?([^",}\s]+)"?', html)
+        account = match.group(1).strip() if match else "NoKuaishouID"
+
+    def clean(value, fallback, limit=70):
+        value = str(value or "").strip()
+        value = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", value)
+        value = re.sub(r"\s+", "_", value)
+        value = value.strip(" ._")
+        return value[:limit] or fallback
+
+    account = clean(account, "NoKuaishouID", 100)
+
+    ts = d.get("timestamp")
+
+    # Fallback timestamp dari HTML Kuaishou jika JSON yt-dlp gagal.
+    if not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        match = re.search(
+            r'"?timestamp"?\s*:\s*"?([0-9]{10,13})',
+            html
+        )
+        ts = int(match.group(1)) if match else None
+
+    if isinstance(ts, (int, float)) and math.isfinite(ts):
+        # Kuaishou dapat memberikan Unix timestamp dalam milidetik.
+        if ts > 100000000000:
+            ts = ts / 1000
+
+        dt = datetime.fromtimestamp(
+            ts, timezone(timedelta(hours=7))
+        )
+        date = dt.strftime("%d%m%Y")
+        clock = dt.strftime("%H%M%S")
+    else:
+        date = "UnknownDate"
+        clock = "UnknownTime"
+
+    video_id = d.get("id")
+    if not video_id:
+        url_match = re.search(
+            r"/(?:short-video|fw/photo)/([A-Za-z0-9]+)",
+            sys.argv[5]
+        )
+        video_id = url_match.group(1) if url_match else "UnknownID"
+    video_id = clean(video_id, "UnknownID", 100)
+
+    title_part = ""
+    if title_mode in ("1", "2", "3"):
+        if title_mode == "3":
+            title = manual_title
+            limit = 70
+        else:
+            title = d.get("title") or ""
+            limit = 60 if title_mode == "1" else 35
+
+        title = clean(title, "", limit)
+        if title:
+            title_part = f"_{title}"
+
+    print(f"{account}{title_part}_{date}_{clock}_[{video_id}]")
+
+except Exception as e:
+    print(f"Metadata error: {e}", file=sys.stderr)
+    sys.exit(1)
+PYKUAISHOU
+)
+    result=$?
+    rm -f "$meta" "$page"
+
+    [ "$result" -eq 0 ] && [ -n "$base" ] || return 1
+    printf '%s\n' "$base"
+}
+
+download_regular() {
+    local url="$1"
+    local title clean_title vfile
+    local PATHFILE output_template douyin_base
+    local -a args=()
+    local douyin_title_mode="" douyin_manual_title=""
+    local kuaishou_title_mode="" kuaishou_manual_title=""
+    local kuaishou_base="" kuaishou_video_id="" kuaishou_duplicate=""
+
+    # MEDIADL_BILIBILI_NORMALIZE_V1
+    # Normalisasi Bilibili sebelum pemeriksaan metadata dan kualitas.
+    local bili_resolved="" bili_bvid=""
+
+    if [[ "$url" =~ ^https?://(www\.)?b23\.tv/ ]]; then
+        echo "Shortlink Bilibili terdeteksi."
+
+        bili_resolved=$(curl -fsSL --max-time 30 \
+            -o /dev/null -w '%{url_effective}' "$url" 2>/dev/null || true)
+
+        if [ -n "$bili_resolved" ]; then
+            url="$bili_resolved"
+        else
+            echo "Gagal menyelesaikan shortlink Bilibili."
+            return 1
+        fi
+    fi
+
+    if [[ "$url" =~ bilibili\.com/(id/)?video/(BV[[:alnum:]]+) ]]; then
+        bili_bvid="${BASH_REMATCH[2]}"
+        url="https://www.bilibili.com/video/$bili_bvid/"
+        echo "Bilibili URL dinormalisasi: $bili_bvid"
+    fi
+
+    # Kuaishou: ksdl sebagai downloader utama, KS-Downloader sebagai fallback.
+    if printf '%s' "$url" |
+        grep -Eqi '^https?://([a-z0-9-]+\.)*(kuaishou\.(com|cn)|gifshow\.com)(/|:|[?#]|$)'; then
+
+        echo "Kuaishou terdeteksi."
+        echo
+        echo "Pilihan format nama file:"
+        echo "  0. Format lama (tanpa judul)"
+        echo "  1. Judul asli (maksimal 60 karakter)"
+        echo "  2. Judul pendek otomatis (maksimal 35 karakter)"
+        echo "  3. Masukkan judul sendiri"
+        echo
+
+        if ! read -r -t 5 -p "Pilih [0] (otomatis dalam 5 detik): " kuaishou_title_mode; then
+            echo
+            echo "Waktu habis. Otomatis memilih format lama (0)."
+            kuaishou_title_mode=0
+        fi
+
+        [ -n "$kuaishou_title_mode" ] || kuaishou_title_mode=0
+
+        case "$kuaishou_title_mode" in
+            0|1|2) ;;
+            3)
+                echo
+                read -r -p "Judul video: " kuaishou_manual_title
+                ;;
+            *) kuaishou_title_mode=0 ;;
+        esac
+
+        echo
+        echo "Membaca metadata untuk penamaan file..."
+
+        kuaishou_base=$(get_kuaishou_output_base \
+            "$url" "$kuaishou_title_mode" "$kuaishou_manual_title")
+
+        if [ -n "$kuaishou_base" ]; then
+            echo "Nama file: $kuaishou_base"
+        else
+            echo "Metadata penamaan gagal dibaca."
+            echo "ksdl akan menggunakan ID video sebagai nama dasar."
+        fi
+
+        # Ambil ID video dari metadata.
+        if [[ "$kuaishou_base" =~ _\[([A-Za-z0-9]+)\]$ ]]; then
+            kuaishou_video_id="${BASH_REMATCH[1]}"
+        fi
+
+        # Jika metadata gagal, ambil ID dari URL langsung.
+        if [ -z "$kuaishou_video_id" ]; then
+            if [[ "$url" =~ /short-video/([A-Za-z0-9]+) ]]; then
+                kuaishou_video_id="${BASH_REMATCH[1]}"
+            elif [[ "$url" =~ /fw/photo/([A-Za-z0-9]+) ]]; then
+                kuaishou_video_id="${BASH_REMATCH[1]}"
+            fi
+        fi
+
+        # Untuk short link, ikuti redirect jika ID belum ditemukan.
+        if [ -z "$kuaishou_video_id" ]; then
+            kuaishou_resolved_url=$(curl -LfsS --max-time 15 \
+                -o /dev/null -w '%{url_effective}' "$url" 2>/dev/null || true)
+
+            if [[ "$kuaishou_resolved_url" =~ /short-video/([A-Za-z0-9]+) ]]; then
+                kuaishou_video_id="${BASH_REMATCH[1]}"
+            elif [[ "$kuaishou_resolved_url" =~ /fw/photo/([A-Za-z0-9]+) ]]; then
+                kuaishou_video_id="${BASH_REMATCH[1]}"
+            fi
+        fi
+
+        # Periksa ID pada nama file lama maupun baru.
+        if [ -n "$kuaishou_video_id" ]; then
+            echo "ID video untuk pemeriksaan duplikat: $kuaishou_video_id"
+
+            kuaishou_duplicate=$(find "$DEST" -type f -iname '*.mp4' -print0 2>/dev/null |
+                while IFS= read -r -d '' kuaishou_file; do
+                    kuaishou_name="${kuaishou_file##*/}"
+                    case "$kuaishou_name" in
+                        "$kuaishou_video_id.mp4"|"$kuaishou_video_id"-*.mp4|*"[$kuaishou_video_id].mp4")
+                            printf '%s\n' "$kuaishou_file"
+                            break
+                            ;;
+                    esac
+                done)
+
+            if [ -n "$kuaishou_duplicate" ]; then
+                echo
+                echo "[mediadl] VIDEO SUDAH ADA. Unduhan dilewati."
+                echo "File: $kuaishou_duplicate"
+                return 0
+            fi
+        else
+            echo "[mediadl] ID video tidak berhasil diperoleh; pemeriksaan duplikat tidak dapat dilakukan."
+        fi
+
+        echo
+        echo "Menjalankan ksdl (downloader utama)..."
+
+        if python "$HOME/bin/ksdl" "$url" "$kuaishou_base"; then
+            return 0
+        fi
+
+        echo
+        echo "[mediadl] ksdl gagal. Menjalankan KS-Downloader sebagai fallback..."
+
+        local kuaishou_snapshot fallback_status
+
+        kuaishou_snapshot=$(mktemp) || return 1
+
+        find "$DEST" -type f -iname '*.mp4' -print0 > "$kuaishou_snapshot"
+
+        python "$HOME/KS-Downloader/main.py" download "$url"
+        fallback_status=$?
+
+        if [ "$fallback_status" -eq 0 ] && [ -n "$kuaishou_base" ]; then
+            python - "$DEST" "$kuaishou_base" "$kuaishou_snapshot" <<'PYRENAME'
+from pathlib import Path
+import sys
+import shutil
+import os
+
+root = Path(sys.argv[1])
+base = sys.argv[2]
+snapshot = Path(sys.argv[3])
+
+before = {
+    str(Path(os.fsdecode(item)).resolve())
+    for item in snapshot.read_bytes().split(b"\0")
+    if item
+}
+
+after = [
+    path for path in root.glob("*.mp4")
+    if path.is_file()
+    and str(path.resolve()) not in before
+]
+
+if len(after) != 1:
+    print(
+        f"[mediadl] Rename fallback dilewati: "
+        f"ditemukan {len(after)} MP4 baru."
+    )
+    sys.exit(0)
+
+source = after[0]
+target = root / f"{base}.mp4"
+counter = 1
+
+while target.exists():
+    target = root / f"{base}-{counter}.mp4"
+    counter += 1
+
+try:
+    shutil.move(str(source), str(target))
+    print(f"[mediadl] Nama fallback: {target.name}")
+
+except Exception as exc:
+    print(f"[mediadl] Gagal menata nama fallback: {exc}")
+    sys.exit(1)
+PYRENAME
+            if [ "$?" -ne 0 ]; then
+                echo "[mediadl] Peringatan: penataan nama fallback gagal."
+            fi
+        fi
+
+        rm -f "$kuaishou_snapshot"
+        return "$fallback_status"
+    fi
+
+    # Pilihan nama file Douyin sebelum pemeriksaan kualitas.
+    if printf '%s' "$url" |
+        grep -Eqi '^https?://([a-z0-9-]+\.)*(ies)?douyin\.com(/|$)'; then
+
+        echo "Douyin terdeteksi."
+        echo
+        echo "Pilihan format nama file:"
+        echo "  0. Format lama (tanpa judul)"
+        echo "  1. Judul asli (maksimal 60 karakter)"
+        echo "  2. Judul pendek otomatis (maksimal 35 karakter)"
+        echo "  3. Masukkan judul sendiri"
+        echo
+
+        if ! read -r -t 5 -p "Pilih [0] (otomatis dalam 5 detik): " douyin_title_mode; then
+            echo
+            echo "Waktu habis. Otomatis memilih format lama (0)."
+            douyin_title_mode=0
+        fi
+
+        [ -n "$douyin_title_mode" ] || douyin_title_mode=0
+
+        case "$douyin_title_mode" in
+            0|1|2)
+                ;;
+            3)
+                echo
+                read -r -p "Judul video: " douyin_manual_title
+                ;;
+            *)
+                douyin_title_mode=0
+                ;;
+        esac
+
+
+        echo
+        echo "Membaca metadata untuk penamaan file..."
+
+        douyin_base=$(get_douyin_output_base \
+            "$url" "$douyin_title_mode" "$douyin_manual_title")
+
+        if [ -n "$douyin_base" ]; then
+            output_template="$DEST/$douyin_base.%(ext)s"
+            echo "Nama file: $douyin_base"
+        else
+            echo "Metadata Douyin gagal dibaca."
+            echo "Menggunakan nama standar sebagai fallback."
+        fi
+
+    # Khusus Facebook.
+    elif printf '%s' "$url" |
+        grep -Eqi '^https?://([a-z0-9-]+\.)*(facebook\.com|fb\.watch)(/|$)'; then
+
+        echo "Facebook terdeteksi."
+        echo "Mengambil dan membersihkan judul..."
+
+        title=$(yt-dlp \
+            --impersonate chrome \
+            --no-playlist \
+            --get-title \
+            "$url" 2>/dev/null | head -n 1)
+
+        [ -n "$title" ] || title="Facebook Reel"
+
+        clean_title=$(printf '%s' "$title" |
+            sed -E \
+                -e 's/^[[:space:]]*[0-9][0-9.,]*[[:space:]]+(reactions?|likes?)[[:space:]]*[·|｜][[:space:]]*[0-9][0-9.,]*[[:space:]]+comments?[[:space:]]*[_·|｜:-]*[[:space:]]*//I' \
+                -e 's/^[0-9.,]+[KMBkmb]? views?([[:space:]· ｜|]*([0-9.,]+[KMBkmb]? (reactions?|likes?))?)*//I')
+
+        [ -n "$clean_title" ] && title="$clean_title"
+
+        title=$(safe_name "$title")
+        title="${title:0:50}"
+        [ -n "$title" ] || title="Facebook Reel"
+
+        echo "Nama file: $title"
+        output_template="$DEST/$title [%(id)s].%(ext)s"
+
+    elif printf '%s' "$url" |
+        grep -Eqi '^https?://([a-z0-9-]+\.)*threads\.com(/|$)'; then
+
+        output_template="$DEST/%(description,title,id).180B [%(id)s].%(ext)s"
+
+    # Khusus RedNote: ambil redId dan nama kreator dari halaman profil.
+    elif [[ "$DEST" == "$OUT/tevirednote" ]]; then
+
+        local rednote_page rednote_profile
+        local rednote_userid="" rednote_redid="" rednote_name=""
+
+        echo "RedNote terdeteksi."
+        echo "Mengambil identitas kreator..."
+
+        rednote_page=$(curl -sL --max-time 25 \
+            -A 'Mozilla/5.0 (iPhone)' "$url" 2>/dev/null || true)
+
+        rednote_userid=$(printf '%s' "$rednote_page" |
+            grep -oP 'author-username" href="/user/profile/\K[0-9a-f]+' |
+            head -1)
+
+        rednote_name=$(printf '%s' "$rednote_page" |
+            grep -oP 'author-username"[^>]*>(<!--\[-->)?\K[^<]+' |
+            head -1)
+
+        if [ -n "$rednote_userid" ]; then
+            rednote_profile=$(curl -sL --max-time 25 \
+                -A 'Mozilla/5.0 (iPhone)' \
+                "https://www.xiaohongshu.com/user/profile/$rednote_userid" \
+                2>/dev/null || true)
+
+            rednote_redid=$(printf '%s' "$rednote_profile" |
+                grep -oP '"redId":"\K[^"]+' | head -1)
+        fi
+
+        # Validasi redId sebelum digunakan sebagai nama file.
+        if [[ "$rednote_redid" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "RedNote ID: $rednote_redid"
+        else
+            rednote_redid="unknown"
+            echo "Peringatan: RedNote ID kreator tidak berhasil dibaca."
+        fi
+
+        [ -n "$rednote_name" ] || rednote_name="$rednote_redid"
+
+        # Bersihkan entitas HTML pada nama kreator.
+        rednote_name=$(python -c 'import html,sys; print(html.unescape(sys.argv[1]))' \
+            "$rednote_name" 2>/dev/null)
+
+        output_template="$DEST/$rednote_redid - %(title).180B [%(id)s].%(ext)s"
+    fi
+
+    # MEDIADL_BILIBILI_DEST_V1
+    # Folder khusus hasil unduhan Bilibili.
+    if [[ "$url" =~ bilibili\.com/video/BV[[:alnum:]]+ ]]; then
+        BILI_DEST="/storage/emulated/0/termux/termuxvid/tevibilibili"
+        mkdir -p "$BILI_DEST" || {
+            echo "Gagal membuat folder Bilibili."
+            return 1
+        }
+        output_template="$BILI_DEST/%(title).180B [%(id)s].%(ext)s"
+        echo "Folder tujuan Bilibili: $BILI_DEST"
+    fi
+
+    # Fallback untuk platform yang belum memiliki template khusus.
+    [ -n "$output_template" ] ||
+        output_template="$DEST/%(title).180B [%(id)s].%(ext)s"
+
+    # Pemeriksaan kualitas dilakukan setelah pilihan nama file.
+    choose_format "$url" "" || return 1
+
+    # Mencatat lokasi file video hasil unduhan.
+    PATHFILE=$(mktemp) || {
+        echo "Gagal membuat file pencatat hasil unduhan."
+        return 1
+    }
+    ACTIVE_TMP="$PATHFILE"
+
+    # Opsi dasar unduhan.
+    args+=(
+        --continue
+        --no-overwrites
+        --no-playlist
+        --impersonate chrome
+        --retries 10
+        --fragment-retries 10
+        -N 4
+        --retry-sleep "fragment:exp=1:20"
+        -f "$FMT"
+        --merge-output-format mp4
+        --print-to-file "after_move:filepath" "$PATHFILE"
+    )
+
+    args+=(-o "$output_template")
+
+    # Embed metadata khusus Douyin.
+    if printf '%s' "$url" |
+        grep -Eqi '^https?://([a-z0-9-]+\.)*(ies)?douyin\.com(/|$)'; then
+        args+=(--embed-metadata)
+    fi
+
+    if yt-dlp "${args[@]}" "${SUB_ARGS[@]}" "$url"; then
+        :
+    else
+        echo
+        echo "Unduhan dengan subtitle Indonesia gagal."
+        echo "Mencari bahasa asli video..."
+
+        original_lang=""
+        meta_json=$(mktemp)
+
+        if yt-dlp --impersonate chrome --no-playlist \
+            --no-warnings --dump-single-json "$url" \
+            > "$meta_json" 2>/dev/null; then
+
+            original_lang=$(python - "$meta_json" <<'PYLANG'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+
+    tracks = []
+    for group in ("subtitles", "automatic_captions"):
+        collection = data.get(group) or {}
+        if isinstance(collection, dict):
+            tracks.extend(collection.keys())
+
+    tracks = list(dict.fromkeys(tracks))
+    tracks = [
+        x for x in tracks
+        if x.lower() not in ("id", "in")
+        and not x.lower().startswith(("id-", "in-"))
+    ]
+
+    native = data.get("language") or ""
+    selected = ""
+
+    if native:
+        for lang in tracks:
+            if lang.lower() == native.lower():
+                selected = lang
+                break
+
+        if not selected:
+            prefix = native.lower().split("-")[0]
+            for lang in tracks:
+                if lang.lower().split("-")[0] == prefix:
+                    selected = lang
+                    break
+
+    if not selected and tracks:
+        selected = tracks[0]
+
+    print(selected)
+except Exception:
+    pass
+PYLANG
+)
+        fi
+
+        rm -f "$meta_json"
+
+        if [ -n "$original_lang" ]; then
+            echo "Bahasa asli terdeteksi: $original_lang"
+            echo "Mencoba mengunduh subtitle bahasa asli..."
+
+            if yt-dlp \
+                --impersonate chrome \
+                --no-playlist \
+                --skip-download \
+                --write-subs \
+                --write-auto-subs \
+                --sub-langs "$original_lang" \
+                --sub-format "srt/vtt/best" \
+                --convert-subs srt \
+                --sleep-subtitles 2 \
+                -o "$output_template" \
+                "$url"; then
+                echo "Percobaan subtitle bahasa asli selesai."
+            else
+                echo "Subtitle bahasa asli gagal diunduh."
+            fi
+        else
+            echo "Bahasa asli atau subtitle alternatif tidak ditemukan."
+        fi
+
+        echo
+        echo "Melanjutkan unduhan video tanpa subtitle..."
+
+        if ! yt-dlp "${args[@]}" "$url"; then
+            retry_success=0
+
+            # Retry format satu per satu hanya untuk TikTok.
+            if [[ "$url" =~ ^https?://([^/]+\.)?tiktok\.com(/|$) ]]; then
+                IFS='/' read -r -a retry_candidates <<< "$FMT"
+
+                if [ "${#retry_candidates[@]}" -gt 1 ]; then
+                    echo
+                    echo "Format TikTok pertama gagal."
+                    echo "Mencoba kandidat berikutnya sesuai urutan resolusi dan codec..."
+
+                    for ((ci=1; ci<${#retry_candidates[@]}; ci++)); do
+                        retry_args=("${args[@]}")
+                        replaced=0
+
+                        for ((ai=0; ai<${#retry_args[@]}; ai++)); do
+                            if [ "${retry_args[$ai]}" = "-f" ] &&
+                               [ $((ai + 1)) -lt "${#retry_args[@]}" ]; then
+                                retry_args[$((ai + 1))]="${retry_candidates[$ci]}"
+                                replaced=1
+                                break
+                            fi
+                        done
+
+                        [ "$replaced" -eq 1 ] || continue
+
+                        # Format baru harus memulai file sementara yang bersih.
+                        retry_args+=(--no-continue --force-overwrites)
+
+                        echo
+                        echo "Kandidat TikTok $((ci + 1))/${#retry_candidates[@]}: ${retry_candidates[$ci]}"
+
+                        if yt-dlp "${retry_args[@]}" "$url"; then
+                            retry_success=1
+                            break
+                        fi
+                    done
+                fi
+            fi
+
+            if [ "$retry_success" -ne 1 ]; then
+                rm -f "$PATHFILE"
+                ACTIVE_TMP=""
+
+                echo
+                echo "Unduhan video tetap gagal."
+                echo "Untuk detail error: yt-dlp -v 'URL'"
+                return 1
+            fi
+        fi
+
+        echo "Video berhasil diunduh."
+    fi
+
+    while IFS= read -r vfile; do
+        [ -f "$vfile" ] && strip_sub_lang "$vfile"
+    done < "$PATHFILE"
+
+    # Tanam metadata khusus RedNote setelah seluruh proses unduhan selesai.
+    if [[ "$DEST" == "$OUT/tevirednote" ]] &&
+        [ -n "$rednote_redid" ]; then
+
+        while IFS= read -r vfile; do
+            [ -f "$vfile" ] || continue
+            [[ "$vfile" == *.mp4 ]] || continue
+
+            rednote_video_id=$(python - "$vfile" <<'PYID'
+import os
+import re
+import sys
+
+name = os.path.basename(sys.argv[1])
+m = re.search(r'\[([A-Za-z0-9]+)\]\.mp4$', name, re.I)
+print(m.group(1) if m else "")
+PYID
+)
+
+            if [ -z "$rednote_video_id" ]; then
+                echo "[RedNote] ID video tidak ditemukan: ${vfile##*/}"
+                continue
+            fi
+
+            rednote_title="${vfile##*/}"
+            rednote_title="${rednote_title#"$rednote_redid - "}"
+            rednote_title="${rednote_title% \[$rednote_video_id\].mp4}"
+
+            rednote_comment="Judul: $rednote_title | RedNote ID: $rednote_redid | User ID: $rednote_userid | Video ID: $rednote_video_id"
+
+            rednote_description="Judul video: $rednote_title
+Nama kreator: $rednote_name
+RedNote ID: $rednote_redid
+User ID: $rednote_userid
+Video ID: $rednote_video_id"
+
+            rednote_tmp=$(mktemp "${vfile%/*}/.rednote-XXXXXX") || continue
+
+            echo "[RedNote] Menanam metadata: $rednote_video_id"
+
+            if ffmpeg -hide_banner -loglevel error -y \
+                -i "$vfile" \
+                -map 0 -c copy -map_metadata 0 \
+                -metadata title="$rednote_title" \
+                -metadata comment="$rednote_comment" \
+                -metadata description="$rednote_description" \
+                -movflags +faststart -f mp4 "$rednote_tmp"; then
+
+                if mv -f "$rednote_tmp" "$vfile"; then
+                    echo "[RedNote] Metadata berhasil ditanam."
+                else
+                    echo "[RedNote] Gagal mengganti file asli."
+                    rm -f "$rednote_tmp"
+                fi
+            else
+                echo "[RedNote] FFmpeg gagal. File asli dipertahankan."
+                rm -f "$rednote_tmp"
+            fi
+
+        done < "$PATHFILE"
+    fi
+
+    rm -f "$PATHFILE"
+    ACTIVE_TMP=""
+
+    echo
+    echo "Unduhan berhasil."
+}
+
+
+# Ekstrak seluruh video dari postingan Facebook multi-video.
+download_facebook_post() {
+    local post_url="$1"
+    local ids id count=0 result=0
+
+    echo "Facebook multi-video terdeteksi."
+    echo "Mengambil daftar video dari postingan..."
+
+    if ! ids=$(python - "$post_url" <<'PYFB'
+import re
+import sys
+import urllib.request
+
+url = sys.argv[1]
+
+headers = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/138.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+try:
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as response:
+        page = response.read().decode("utf-8", errors="replace")
+
+    pattern = (
+        r'"browser_native_sd_url"\s*:\s*"(https:[^"]+)"'
+        r'\s*,\s*"browser_native_hd_url"\s*:\s*"(https:[^"]+)"'
+        r'\s*,\s*"id"\s*:\s*"(\d+)"'
+    )
+
+    seen = set()
+
+    for match in re.finditer(pattern, page):
+        video_id = match.group(3)
+
+        if video_id not in seen:
+            seen.add(video_id)
+            print(video_id)
+
+    if not seen:
+        print("Tidak ditemukan video dengan pola yang dikenali.", file=sys.stderr)
+        sys.exit(2)
+
+except Exception as exc:
+    print(f"Gagal mengambil postingan Facebook: {exc}", file=sys.stderr)
+    sys.exit(1)
+PYFB
+    ); then
+        echo "Ekstraksi video gagal. Tidak ada unduhan yang dijalankan."
+        return 1
+    fi
+
+    while IFS= read -r id; do
+        [[ "$id" =~ ^[0-9]+$ ]] || continue
+
+        count=$((count + 1))
+        echo
+        echo "========== VIDEO $count =========="
+        echo "ID: $id"
+
+        if ! download_regular "https://www.facebook.com/watch/?v=$id"; then
+            echo "Video $id gagal diunduh."
+            result=1
+        fi
+    done <<< "$ids"
+
+    echo
+    echo "Total video ditemukan: $count"
+
+    return "$result"
+}
+
+TEXT=""
+PICKER_COUNT=0
+
+if [ "$#" -gt 0 ]; then
+    TEXT=$(printf '%s\n' "$@")
+else
+    echo "Tempel URL, magnet, path .torrent atau teks promosi."
+    echo "Bisa berisi beberapa input sekaligus."
+    echo "Ketik :pick untuk memilih file torrent Android."
+    echo "Kirim baris kosong untuk mulai."
+    echo
+
+    while IFS= read -r line; do
+        [ -z "$line" ] && break
+
+        if [[ "$line" == ":pick" ]]; then
+            if ! command -v termux-storage-get >/dev/null 2>&1; then
+                echo "termux-storage-get belum tersedia."
+                echo "Pasang: pkg install termux-api"
+                echo "Pastikan aplikasi Termux:API juga terpasang."
+                continue
+            fi
+
+            if [ -z "$PICKER_TMP_DIR" ]; then
+                PICKER_TMP_DIR=$(mktemp -d \
+                    "${TMPDIR:-$HOME}/mediadl-torrent.XXXXXX") || {
+                    echo "Gagal membuat direktori sementara."
+                    continue
+                }
+            fi
+
+            PICKER_COUNT=$((PICKER_COUNT + 1))
+            picker_file="$PICKER_TMP_DIR/selected-$PICKER_COUNT.torrent"
+
+            echo "Pilih file .torrent dari Android..."
+
+            if termux-storage-get "$picker_file"; then
+                # Tunggu proses penyalinan dokumen Android selesai.
+                for wait_try in {1..20}; do
+                    [ -s "$picker_file" ] && break
+                    sleep 0.5
+                done
+
+                if [ -s "$picker_file" ]; then
+                    TEXT+="$picker_file"$'\n'
+                    echo "File torrent berhasil dipilih."
+                    echo "Nama: ${picker_file##*/}"
+                else
+                    rm -f "$picker_file"
+                    echo "File kosong atau pemilihan dibatalkan."
+                fi
+            else
+                rm -f "$picker_file"
+                echo "Pemilihan dibatalkan atau gagal."
+            fi
+        else
+            TEXT+="$line"$'\n'
+        fi
+    done
+fi
+
+# Ekstrak URL, magnet, dan path .torrent lokal dari setiap baris.
+# Path lokal diperiksa sebagai satu baris utuh agar spasi/apostrof pada nama aman.
+URLS=$(python - "$TEXT" <<'PYURL'
+import os
+import re
+import sys
+
+text = sys.argv[1]
+seen = set()
+
+for line in text.splitlines():
+    candidate = line.strip()
+    if not candidate:
+        continue
+
+    # Hilangkan tanda kutip pembungkus.
+    if len(candidate) >= 2 and candidate[0] == candidate[-1] and candidate[0] in ("'", '"'):
+        candidate = candidate[1:-1]
+
+    # Dukungan ~/Downloads dan path file://.
+    candidate = os.path.expanduser(candidate)
+
+    if candidate.startswith("file://"):
+        from urllib.parse import urlparse, unquote
+        candidate = unquote(urlparse(candidate).path)
+
+    # Prioritaskan path .torrent lokal utuh.
+    if candidate.lower().endswith('.torrent') and os.path.isfile(candidate):
+        if candidate not in seen:
+            seen.add(candidate)
+            print(candidate)
+        continue
+
+    # Selain path lokal, ekstrak URL dan magnet seperti perilaku sebelumnya.
+    items = re.findall(r'''(?:https?://|magnet:\?)[^\s<>"']+''', line)
+    for item in items:
+        item = item.rstrip("),.;!?]}»")
+        if item and item not in seen:
+            seen.add(item)
+            print(item)
+PYURL
+)
+
+if [ -z "$URLS" ]; then
+    echo "Tidak ditemukan URL."
+    exit 1
+fi
+
+if command -v termux-wake-lock >/dev/null 2>&1; then
+    termux-wake-lock 2>/dev/null && WAKELOCK=1
+fi
+
+SCAN_DIRS=()
+
+while IFS= read -r url <&3; do
+    [ -z "$url" ] && continue
+
+    echo
+    set_output_dir "$url" || { echo "Gagal membuat folder output: $DEST"; continue; }
+    # Simpan folder tujuan setiap URL agar pemindaian dan laporan sesuai platform.
+    if [[ ! " ${SCAN_DIRS[*]} " == *" $DEST "* ]]; then
+        SCAN_DIRS+=("$DEST")
+    fi
+    if is_adobe_s3 "$url"; then
+        echo "URL: Adobe S3 (signed URL disembunyikan)"
+    else
+        echo "URL: $url"
+    fi
+
+    if [[ "$url" == magnet:?* ]]; then
+        download_torrent "$url"
+    elif [[ "${url,,}" == *.torrent && -f "$url" ]]; then
+        download_torrent "$url"
+    elif [[ "$url" =~ ^https?://[^/]*\.?susercontent\.com/.*\.mp4([?#].*)?$ ]]; then
+        download_regular "$url"
+    elif [[ "$url" =~ ^https?://sv\.shopee\.co\.id/share-video/ ]]; then
+        download_shopee_video "$url"
+    elif [[ "$url" =~ ^https?://id\.shp\.ee/ ]]; then
+        download_shopee_link "$url"
+    elif [[ "$url" =~ ^https?://([^/]+\.)?shopee\.co\.id/ ]] ||
+         [[ "$url" =~ ^https?://([^/]+\.)?shopee\.com/ ]]; then
+        download_shopee_link "$url"
+    elif [[ "${url,,}" =~ ^https?://([a-z0-9-]+\.)*facebook\.com/groups/[^/]+/posts/[0-9]+/?([?#].*)?$ ]] ||
+         [[ "${url,,}" =~ ^https?://([a-z0-9-]+\.)*facebook\.com/groups/[^/]+/permalink/[0-9]+/?([?#].*)?$ ]] ||
+         [[ "${url,,}" =~ ^https?://([a-z0-9-]+\.)*facebook\.com/story\.php\? ]] ||
+         [[ "${url,,}" =~ ^https?://([a-z0-9-]+\.)*facebook\.com/share/p/[a-z0-9]+/?([?#].*)?$ ]]; then
+        download_facebook_post "$url"
+    elif is_adobe_s3 "$url"; then
+        download_direct_file "$url"
+    elif is_hls "$url"; then
+        download_hls "$url"
+    elif is_direct_file "$url"; then
+        download_direct_file "$url"
+    else
+        download_regular "$url"
+    fi
+done 3<<< "$URLS"
+
+echo "Memindai media agar video terdeteksi aplikasi..."
+for scan_dir in "${SCAN_DIRS[@]}"; do
+    echo "Folder yang dipindai: $scan_dir"
+    termux-media-scan "$scan_dir"
+done
+
+echo
+echo "Proses selesai."
+if (( ${#SCAN_DIRS[@]} > 0 )); then
+    for result_dir in "${SCAN_DIRS[@]}"; do
+        echo "Folder hasil: $result_dir"
+    done
+else
+    echo "Tidak ada folder tujuan yang tercatat."
+fi

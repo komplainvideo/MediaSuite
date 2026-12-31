@@ -1,0 +1,223 @@
+#!/data/data/com.termux/files/usr/bin/python
+
+import json
+import subprocess
+import sys
+import tempfile
+import shutil
+import os
+import re
+from pathlib import Path
+
+YTDLP = "/data/data/com.termux/files/usr/bin/yt-dlp"
+OUTDIR = Path("/storage/emulated/0/termux/termuxvid/tevikuaishou")
+
+def main():
+    if len(sys.argv) not in (2, 3):
+        print("Pemakaian: ksdl URL [NAMA_DASAR]")
+        return 2
+
+    url = sys.argv[1]
+    requested_name = sys.argv[2] if len(sys.argv) == 3 else ""
+    requested_name = re.sub(
+        r'[\\/:*?"<>|\x00-\x1f]', "_", requested_name
+    ).strip(" ._")
+
+    print("[ksdl] Membaca identitas akun Kuaishou...")
+    page = subprocess.run(
+        ["curl", "-fsSL", "-A", "Mozilla/5.0 (iPhone)", url],
+        capture_output=True, text=True
+    )
+    html = page.stdout if page.returncode == 0 else ""
+
+    kwai_match = re.search(r'"kwaiId"\s*:\s*"([^"]+)"', html)
+    user_match = re.search(
+        r'"userId"\s*:\s*"?([A-Za-z0-9_-]+)"?', html
+    )
+
+    kwai_id = kwai_match.group(1) if kwai_match else ""
+    user_id = user_match.group(1) if user_match else ""
+    account_id = kwai_id or user_id or "UnknownKuaishouID"
+
+    comment_metadata = (
+        f"Kuaishou 快手号={account_id}; "
+        f"kwaiId={kwai_id or 'Unknown'}; "
+        f"userId={user_id or 'Unknown'}"
+    )
+
+    print(f"[ksdl] 快手号: {account_id}")
+
+    OUTDIR.mkdir(parents=True, exist_ok=True)
+
+    print("[ksdl] Membaca daftar format...")
+
+    info = subprocess.run(
+        [YTDLP, "-J", "--no-warnings", url],
+        capture_output=True, text=True
+    )
+
+    if info.returncode != 0:
+        print("[ksdl] Gagal mengambil metadata:")
+        print(info.stderr)
+        return info.returncode
+
+    try:
+        data = json.loads(info.stdout)
+    except json.JSONDecodeError:
+        print("[ksdl] Respons JSON tidak valid.")
+        return 1
+
+    formats = data.get("formats", [])
+    primary = [
+        f for f in formats
+        if f.get("format_id", "").startswith("kuaishou-")
+        and not f.get("format_id", "").endswith("-backup")
+        and f.get("source_preference", 0) > 0
+    ]
+
+    primary.sort(
+        key=lambda f: (
+            f.get("height") or 0,
+            f.get("tbr") or 0,
+            f.get("vcodec") == "avc1",
+        ),
+        reverse=True
+    )
+
+    if not primary:
+        print("[ksdl] Tidak menemukan format primary Kuaishou.")
+        return 1
+
+    attempts = []
+    by_id = {f.get("format_id"): f for f in formats}
+
+    for f in primary:
+        fid = f["format_id"]
+        backup_id = fid + "-backup"
+
+        attempts.append(fid)
+
+        if backup_id in by_id:
+            attempts.append(backup_id)
+
+    video_id = data.get("id", "kuaishou")
+
+    with tempfile.TemporaryDirectory(
+        prefix="ksdl-",
+        dir=str(OUTDIR)
+    ) as temp:
+        tempdir = Path(temp)
+
+        for number, fmt in enumerate(attempts, 1):
+            print(f"\n[ksdl] Percobaan {number}/{len(attempts)}: {fmt}")
+
+            result = subprocess.run([
+                YTDLP,
+                "-f", fmt,
+                "-o", str(tempdir / "%(id)s.%(ext)s"),
+                "--no-warnings",
+                "--parse-metadata",
+                f"{comment_metadata}:%(meta_comment)s",
+                "--parse-metadata",
+                "description:%(meta_description)s",
+                "--replace-in-metadata",
+                "meta_description",
+                "$",
+                f"\nOriginal URL: {url}",
+                "--embed-metadata",
+                url
+            ])
+
+            downloaded = [
+                p for p in tempdir.iterdir()
+                if p.is_file() and p.stat().st_size > 0
+            ]
+
+            valid = False
+
+            if result.returncode == 0 and len(downloaded) == 1:
+                source = downloaded[0]
+
+                probe = subprocess.run(
+                    [
+                        "ffprobe", "-v", "error",
+                        "-show_entries", "stream=codec_type",
+                        "-show_entries", "format=duration,size",
+                        "-of", "json", str(source)
+                    ],
+                    capture_output=True, text=True
+                )
+
+                try:
+                    media = json.loads(probe.stdout)
+                    streams = media.get("streams", [])
+                    fmt_info = media.get("format", {})
+
+                    has_video = any(
+                        stream.get("codec_type") == "video"
+                        for stream in streams
+                    )
+                    duration = float(fmt_info.get("duration", 0))
+                    size = int(fmt_info.get("size", 0))
+
+                    valid = (
+                        probe.returncode == 0
+                        and has_video
+                        and duration > 0
+                        and size > 0
+                    )
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    valid = False
+
+                if valid and os.environ.get("KSDL_FULL_DECODE") == "1":
+                    print("[ksdl] Memeriksa dekode penuh dengan FFmpeg...")
+
+                    decode = subprocess.run(
+                        [
+                            "ffmpeg", "-v", "error", "-xerror",
+                            "-i", str(source),
+                            "-map", "0:v:0",
+                            "-map", "0:a?",
+                            "-f", "null", "-"
+                        ],
+                        capture_output=True, text=True
+                    )
+
+                    if decode.returncode != 0:
+                        valid = False
+                        print("[ksdl] Dekode penuh gagal:")
+                        print(decode.stderr[-2000:])
+
+                if valid:
+                    output_stem = requested_name or video_id
+                    destination = OUTDIR / f"{output_stem}{source.suffix}"
+
+                    counter = 1
+                    while destination.exists():
+                        destination = OUTDIR / (
+                            f"{output_stem}-{counter}{source.suffix}"
+                        )
+                        counter += 1
+
+                    shutil.move(str(source), str(destination))
+
+                    print(f"\n[ksdl] BERHASIL: {destination}")
+                    print(
+                        f"[ksdl] Validasi: video OK, "
+                        f"{duration:.3f} detik, {size} byte"
+                    )
+                    return 0
+
+                print(f"[ksdl] Validasi media gagal: {fmt}")
+
+            print(f"[ksdl] Gagal: {fmt}")
+
+            for p in downloaded:
+                p.unlink()
+
+    print("\n[ksdl] Semua percobaan gagal.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

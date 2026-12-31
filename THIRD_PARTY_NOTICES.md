@@ -8,7 +8,8 @@
 | Douyin fork | Unlicense |
 | yt-dlp-threads | Unlicense |
 | curl_cffi | MIT |
-| yt-dlp-ejs | Unlicense AND MIT AND ISC |\n| BGUtil PO Token Provider | GPL-3.0 |
+| yt-dlp-ejs | Unlicense AND MIT AND ISC |
+| BGUtil PO Token Provider | GPL-3.0 |
 
 ## Pending verification
 

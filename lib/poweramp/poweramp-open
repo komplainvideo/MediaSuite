@@ -1,0 +1,27 @@
+#!/data/data/com.termux/files/usr/bin/bash
+
+if [ "$#" -ne 1 ] || [ ! -s "$1" ]; then
+    echo "ERROR: File audio tidak valid."
+    exit 1
+fi
+
+python - "$1" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+
+audio = Path(sys.argv[1]).resolve()
+
+if not audio.is_file() or audio.stat().st_size == 0:
+    raise SystemExit("ERROR: File audio tidak valid.")
+
+print("Memutar:", audio.name)
+
+subprocess.run([
+    "am", "broadcast",
+    "-n", "com.maxmpz.audioplayer/.player.PowerampAPIReceiver",
+    "-a", "com.maxmpz.audioplayer.API_COMMAND",
+    "--ei", "cmd", "20",
+    "-d", audio.as_uri()
+], check=True)
+PY

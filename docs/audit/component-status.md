@@ -7,16 +7,16 @@ Date: 2026-12-31
 
 | Component | Status |
 |---|---|
-| mediadl | Audit pending; production source not yet imported |
-| ytpoweramp | Audit pending; production source not yet imported |
+| mediadl | Source imported; syntax check passed; functional and provenance audits pending |
+| ytpoweramp | Source imported; syntax check passed; functional and provenance audits pending |
 
 ## Helpers
 
 | Component | Status |
 |---|---|
-| BGUtil fallback helper | Lifecycle simulations passed; live YouTube validation pending |
-| aria2c adapter | Provenance and license pending |
-| poweramp-open | Uses official Poweramp External API; helper provenance and license pending |
+| BGUtil fallback helper | Imported; lifecycle simulations passed; live YouTube validation pending; own provenance/license pending |
+| aria2c adapter | Imported; Python syntax check passed; provenance and license pending |
+| poweramp-open | Imported; Bash syntax check passed; uses official Poweramp External API; helper provenance and license pending |
 | poweramp-notify-play | Legacy; not used by current ytpoweramp; excluded from MediaSuite |
 
 ## External dependencies
@@ -33,7 +33,7 @@ Date: 2026-12-31
 | Component | Status |
 |---|---|
 | Kuaishou plugin | Excluded pending provenance and license |
-| ksdl | Local experimental reimplementation; provenance review pending |
+| ksdl | Imported; Python syntax check passed; experimental local reimplementation; provenance and license review pending |
 | KS-Downloader fallback | Excluded from MediaSuite integration |
 
 ## Release policy

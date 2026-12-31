@@ -1,0 +1,521 @@
+#!/data/data/com.termux/files/usr/bin/bash
+
+OUT="/storage/emulated/0/termux/termuxaud"
+
+# Pemeriksaan dependensi
+for cmd in yt-dlp python am; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "ERROR: $cmd tidak ditemukan."
+        exit 1
+    fi
+done
+
+if [ -z "$1" ]; then
+    echo "Pemakaian:"
+    echo 'ytpoweramp "URL YouTube/TikTok/Douyin"'
+    echo 'ytpoweramp "/lokasi/file-audio.m4a"'
+    exit 1
+fi
+
+# Mode offline: putar file lokal
+if [ "$#" -eq 1 ] && [ -f "$1" ]; then
+    OUTPUT_FILE="$1"
+
+    echo
+    echo "Mode     : Pemutaran offline"
+    echo "File     : $OUTPUT_FILE"
+    echo "Membuka Poweramp..."
+
+    "$HOME/bin/poweramp-open" "$OUTPUT_FILE"
+    exit $?
+fi
+
+# WakeLock untuk proses unduhan saat layar mati
+termux-wake-lock || {
+    echo "ERROR: Gagal mengaktifkan WakeLock."
+    exit 1
+}
+
+source "$HOME/bin/bgutil-ytdlp-fallback.sh" || exit 1
+
+RESULT_FILE=""
+
+cleanup() {
+    bgutil_cleanup
+    if [ -n "${RESULT_FILE:-}" ]; then
+        rm -f "$RESULT_FILE"
+    fi
+    termux-wake-unlock
+}
+
+trap cleanup EXIT
+
+# Notifikasi Poweramp dengan tombol putar
+
+
+# Ambil URL dari seluruh argumen share
+URL_ARGS=()
+
+while IFS= read -r URL; do
+    [ -n "$URL" ] && URL_ARGS+=("$URL")
+done < <(
+    printf '%s\n' "$@" |
+    python -c '
+import re
+import sys
+
+text = sys.stdin.read()
+urls = re.findall(r"https?://[^\s<>\" ]+", text)
+
+for url in urls:
+    url = url.rstrip(".,;:!?，。！？、；：）》】」』")
+    if url:
+        print(url)
+'
+)
+
+if [ "${#URL_ARGS[@]}" -eq 0 ]; then
+    echo "ERROR: Tidak ditemukan URL HTTP/HTTPS."
+    exit 1
+fi
+
+echo "URL terdeteksi: ${#URL_ARGS[@]}"
+printf 'URL: %s\n' "${URL_ARGS[@]}"
+
+# Normalisasi URL TikTok
+NORMALIZED_ARGS=()
+
+for ARG in "${URL_ARGS[@]}"; do
+
+    if [[ "$ARG" == *tiktok.com* ]]; then
+
+        NEW_URL=$(python - "$ARG" <<'PYINNER'
+import sys
+import re
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import Request, urlopen
+
+url = sys.argv[1]
+
+try:
+    host = (urlsplit(url).hostname or "").lower()
+
+    if host in ("vt.tiktok.com", "vm.tiktok.com", "t.tiktok.com"):
+        req = Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"}
+        )
+        with urlopen(req, timeout=15) as response:
+            url = response.geturl()
+
+    parts = urlsplit(url)
+    path = re.sub(r"/photo/(\d+)", r"/video/\1", parts.path)
+
+    url = urlunsplit((
+        parts.scheme,
+        parts.netloc,
+        path,
+        parts.query,
+        parts.fragment
+    ))
+
+except Exception:
+    print(
+        "Peringatan: resolusi TikTok gagal, URL asli digunakan.",
+        file=sys.stderr
+    )
+
+print(url)
+PYINNER
+)
+
+        echo "TikTok URL: $NEW_URL"
+
+        # Halaman sound TikTok bukan URL video yang spesifik.
+        if [[ "$NEW_URL" == *"/music/"* ]]; then
+            echo
+            echo "ERROR: Tautan TikTok mengarah ke halaman SOUND/MUSIC."
+            echo "Halaman ini tidak menentukan satu video sumber."
+            echo "Silakan gunakan tautan video TikTok yang spesifik."
+            exit 2
+        fi
+        NORMALIZED_ARGS+=("$NEW_URL")
+    else
+        NORMALIZED_ARGS+=("$ARG")
+    fi
+
+done
+
+mkdir -p "$OUT" || exit 1
+
+RESULT_FILE="$(mktemp)"
+
+echo
+echo "=================================="
+echo "      YTPOWERAMP - TERMUX"
+echo "=================================="
+echo "Format  : Audio kualitas terbaik"
+echo "Folder  : $OUT"
+echo
+
+# Wrapper: fork khusus Douyin, yt-dlp utama untuk situs lain.
+yt-dlp() {
+    local arg
+    local is_youtube=0
+    local -a yt_args=()
+
+    for arg in "$@"; do
+        if [[ "$arg" =~ ^https?://([[:alnum:]-]+\.)*(douyin|iesdouyin)\.com(/|$) ]]; then
+            if [[ -d "$HOME/yt-dlp-douyin-fix/yt_dlp" ]]; then
+                PYTHONPATH="$HOME/yt-dlp-douyin-fix${PYTHONPATH:+:$PYTHONPATH}" \
+                    python -m yt_dlp "$@"
+                return $?
+            else
+                echo "ERROR: Fork yt-dlp Douyin tidak ditemukan." >&2
+                return 127
+            fi
+        fi
+
+        if [[ "$arg" =~ ^https?://([^/]+\.)*(youtube\.com|youtu\.be|youtube-nocookie\.com)(/|$) ]]; then
+            is_youtube=1
+        fi
+    done
+
+    if [[ -s "$HOME/cookies.txt" ]]; then
+        yt_args+=(--cookies "$HOME/cookies.txt")
+    fi
+    yt_args+=("$@")
+
+    if [ "$is_youtube" -eq 1 ]; then
+        bgutil_ytdlp_fallback "${yt_args[@]}"
+    else
+        command yt-dlp "${yt_args[@]}"
+    fi
+}
+
+OUTPUT_TEMPLATE="$OUT/%(title)s [%(id)s].%(ext)s"
+
+for arg in "${NORMALIZED_ARGS[@]}"; do
+    if [[ "$arg" =~ ^https?://([^/]+\.)*(douyin|iesdouyin)\.com(/|$) ]]; then
+        OUTPUT_TEMPLATE="$OUT/%(douyin_id|Douyin)s - %(title)s [%(id)s].%(ext)s"
+        break
+    fi
+done
+
+
+# YTPOWERAMP_YT_DUP_CHECK
+# Cari file OPUS berdasarkan ID video YouTube.
+DUP_FILE="$(python - "$OUT" "${NORMALIZED_ARGS[@]}" <<'PYDUP'
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qs
+import re
+import sys
+
+out = Path(sys.argv[1])
+args = sys.argv[2:]
+
+if len(args) != 1:
+    raise SystemExit(1)
+
+try:
+    u = urlsplit(args[0])
+except Exception:
+    raise SystemExit(1)
+
+host = (u.hostname or "").lower()
+video_id = None
+
+if host == "youtu.be":
+    parts = [x for x in u.path.split("/") if x]
+    if parts:
+        video_id = parts[0]
+elif (
+    host == "youtube.com"
+    or host.endswith(".youtube.com")
+    or host == "youtube-nocookie.com"
+    or host.endswith(".youtube-nocookie.com")
+):
+    if u.path == "/watch":
+        video_id = parse_qs(u.query).get("v", [None])[0]
+    else:
+        parts = [x for x in u.path.split("/") if x]
+        if len(parts) >= 2 and parts[0] in ("shorts", "live", "embed", "v"):
+            video_id = parts[1]
+
+if not video_id or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+    raise SystemExit(1)
+
+extensions = (".webm", ".opus", ".m4a", ".mp3", ".aac", ".ogg", ".mp4")
+matches = sorted(
+    (f for f in out.iterdir()
+     if f.is_file()
+     and any(f.name.endswith(f"[{video_id}]{ext}") for ext in extensions)
+     and f.stat().st_size > 0),
+    key=lambda f: f.stat().st_mtime,
+    reverse=True
+)
+
+if not matches:
+    raise SystemExit(1)
+
+print(matches[0].resolve())
+PYDUP
+)"
+DUP_STATUS=$?
+
+if [ "$DUP_STATUS" -eq 0 ] && [ -n "$DUP_FILE" ]; then
+    echo
+    echo "=================================="
+    echo "VIDEO SUDAH ADA — LEWATI DOWNLOAD"
+    echo "File: $(basename "$DUP_FILE")"
+    echo "Membuka Poweramp..."
+    "$HOME/bin/poweramp-open" "$DUP_FILE"
+    PLAY_STATUS=$?
+    exit "$PLAY_STATUS"
+elif [ "$DUP_STATUS" -ne 1 ]; then
+    exit "$DUP_STATUS"
+fi
+
+
+# Deteksi YouTube sebelum menentukan format.
+IS_YOUTUBE=0
+for arg in "${NORMALIZED_ARGS[@]}"; do
+    if [[ "$arg" =~ ^https?://([^/]+\.)*(youtube\.com|youtu\.be|youtube-nocookie\.com)(/|$) ]]; then
+        IS_YOUTUBE=1
+        break
+    fi
+done
+
+# Pemilihan format: YouTube prioritaskan Opus.
+if [ "${IS_YOUTUBE:-0}" -eq 1 ]; then
+    DOWNLOAD_FORMAT_ARGS=(--format '251/250/249/140/bestaudio')
+    AUDIO_POST_ARGS=()
+    INFO_ARGS=(--write-info-json)
+    echo "Format YouTube: Opus diprioritaskan, tanpa encoding ulang."
+else
+    DOWNLOAD_FORMAT_ARGS=(--format "234")
+    AUDIO_POST_ARGS=(--extract-audio --audio-format best)
+    INFO_ARGS=()
+fi
+
+# Unduhan utama.
+yt-dlp \
+    --no-playlist \
+    --no-overwrites \
+    --impersonate chrome \
+    "${INFO_ARGS[@]}" \
+    "${DOWNLOAD_FORMAT_ARGS[@]}" \
+    "${AUDIO_POST_ARGS[@]}" \
+    --output "$OUTPUT_TEMPLATE" \
+    --print-to-file "after_move:filepath" "$RESULT_FILE" \
+    --newline \
+    "${NORMALIZED_ARGS[@]}"
+
+STATUS=$?
+
+# Fallback IPv4 khusus YouTube jika percobaan pertama gagal.
+IS_YOUTUBE=0
+for arg in "${NORMALIZED_ARGS[@]}"; do
+    if [[ "$arg" =~ ^https?://([^/]+\.)*(youtube\.com|youtu\.be)(/|$) ]]; then
+        IS_YOUTUBE=1
+        break
+    fi
+done
+
+if [ "$STATUS" -ne 0 ] && [ "${IS_YOUTUBE:-0}" -eq 1 ]; then
+    echo
+    echo "Percobaan normal gagal."
+    echo "Mengulang YouTube menggunakan IPv4..."
+
+    rm -f "$RESULT_FILE"
+
+    yt-dlp \
+        --force-ipv4 \
+        --no-playlist \
+        --no-overwrites \
+        --impersonate chrome \
+        "${INFO_ARGS[@]}" \
+        "${DOWNLOAD_FORMAT_ARGS[@]}" \
+        "${AUDIO_POST_ARGS[@]}" \
+        --output "$OUTPUT_TEMPLATE" \
+        --print-to-file "after_move:filepath" "$RESULT_FILE" \
+        --newline \
+        "${NORMALIZED_ARGS[@]}"
+
+    STATUS=$?
+fi
+
+if [ "$STATUS" -ne 0 ]; then
+    echo
+    echo "ERROR: Unduhan gagal."
+    exit "$STATUS"
+fi
+
+if [ ! -s "$RESULT_FILE" ]; then
+    echo "ERROR: Lokasi hasil unduhan tidak ditemukan."
+    exit 1
+fi
+
+OUTPUT_FILE="$(tail -n 1 "$RESULT_FILE")"
+
+if [ ! -f "$OUTPUT_FILE" ]; then
+    echo "ERROR: File audio tidak ditemukan:"
+    echo "$OUTPUT_FILE"
+    exit 1
+fi
+
+# Remux audio YouTube: Opus ke Ogg Opus, AAC/MP4 ke M4A.
+if [ "${IS_YOUTUBE:-0}" -eq 1 ]; then
+    PROCESSED_FILE="$(
+        python - "$OUTPUT_FILE" <<'PYMETA'
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from datetime import datetime, timezone
+
+src = Path(sys.argv[1])
+info_file = Path(str(src) + ".info.json")
+
+def probe(path):
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=codec_name",
+         "-show_entries", "format=format_name",
+         "-of", "json", str(path)],
+        capture_output=True, text=True
+    )
+    if result.returncode:
+        raise RuntimeError("ffprobe gagal memeriksa file")
+    return json.loads(result.stdout)
+
+try:
+    details = probe(src)
+    streams = details.get("streams", [])
+    codec = streams[0].get("codec_name") if streams else None
+    fmt = details.get("format", {}).get("format_name", "")
+
+    if codec == "opus":
+        extension = ".opus"
+        expected_format = "ogg"
+    elif codec == "aac" and ("mp4" in fmt or "mov" in fmt):
+        extension = ".m4a"
+        expected_format = "m4a"
+    else:
+        print(src)
+        raise SystemExit(0)
+
+    dest = src.with_suffix(extension)
+
+    if src == dest:
+        print(src)
+        raise SystemExit(0)
+
+    if dest.exists():
+        raise RuntimeError(f"File tujuan sudah ada: {dest}")
+
+    data = {}
+    if info_file.is_file():
+        data = json.loads(info_file.read_text(encoding="utf-8"))
+
+    timestamp = data.get("release_timestamp") or data.get("timestamp")
+    tags = {
+        "title": data.get("title"),
+        "artist": data.get("uploader") or data.get("channel"),
+        "album": data.get("channel") or data.get("uploader"),
+        "publisher": data.get("uploader"),
+        "comment": data.get("description"),
+        "description": data.get("description"),
+        "url": data.get("webpage_url") or data.get("original_url"),
+        "channel": data.get("channel"),
+        "uploader_id": data.get("uploader_id"),
+        "channel_id": data.get("channel_id"),
+        "channel_url": data.get("channel_url"),
+    }
+
+    upload_date = data.get("upload_date")
+    if upload_date and len(upload_date) == 8:
+        tags["date"] = (
+            f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:]}"
+        )
+
+    if timestamp:
+        dt = datetime.fromtimestamp(int(timestamp), timezone.utc)
+        tags["creation_time"] = dt.isoformat()
+        tags["upload_time"] = dt.strftime("%H:%M:%S UTC")
+
+    temp = dest.with_name(dest.stem + ".tmp" + extension)
+    temp.unlink(missing_ok=True)
+
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(src),
+        "-map", "0:a:0", "-vn",
+        "-c:a", "copy",
+        "-map_metadata", "-1",
+    ]
+
+    for key, value in tags.items():
+        if value is not None and str(value).strip():
+            cmd += ["-metadata", f"{key}={value}"]
+
+    cmd.append(str(temp))
+    result = subprocess.run(cmd)
+
+    if result.returncode != 0 or not temp.is_file() or temp.stat().st_size == 0:
+        raise RuntimeError("FFmpeg gagal membuat file tujuan")
+
+    check = probe(temp)
+    check_streams = check.get("streams", [])
+    check_format = check.get("format", {}).get("format_name", "")
+
+    if (not check_streams
+            or check_streams[0].get("codec_name") != codec
+            or expected_format not in check_format):
+        raise RuntimeError("Verifikasi hasil remux gagal")
+
+    os.replace(temp, dest)
+
+    src.unlink(missing_ok=True)
+
+    if info_file.is_file():
+        new_info = Path(str(dest) + ".info.json")
+        if not new_info.exists():
+            os.replace(info_file, new_info)
+        else:
+            info_file.unlink(missing_ok=True)
+
+    print(dest)
+
+except SystemExit:
+    raise
+except Exception as exc:
+    print(f"Remux/metadata gagal: {exc}", file=sys.stderr)
+    print(src)
+PYMETA
+    )"
+
+    if [ -n "$PROCESSED_FILE" ] && [ -f "$PROCESSED_FILE" ]; then
+        OUTPUT_FILE="$PROCESSED_FILE"
+    else
+        echo "Peringatan: hasil remux tidak tersedia; periksa file sumber."
+    fi
+fi
+
+echo
+echo "Unduhan selesai:"
+echo "$OUTPUT_FILE"
+echo
+echo "Membuka Poweramp..."
+
+"$HOME/bin/poweramp-open" "$OUTPUT_FILE"
+STATUS=$?
+
+if [ "$STATUS" -ne 0 ]; then
+    echo "ERROR: Poweramp gagal membuka file."
+    exit "$STATUS"
+fi
+
+
+echo "Selesai."

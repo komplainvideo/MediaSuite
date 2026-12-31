@@ -4,8 +4,8 @@
 
 | Component | Current identification | Status |
 |---|---|---|
-| mediadl | ~/bin/mediadl | Inventory required |
-| ytpoweramp | ~/bin/ytpoweramp | Inventory required |
+| mediadl | src/mediadl/mediadl | Imported; functional audit pending |
+| ytpoweramp | src/ytpoweramp/ytpoweramp | Imported; functional audit pending |
 
 ## Download engines
 
@@ -46,3 +46,15 @@ validated release compatibility matrix.
 - Must start only when needed.
 - Must stop after the operation.
 - Never leave an unnecessary background listener running.
+
+## Local helper scripts
+
+| Component | Repository path | Status |
+|---|---|---|
+| BGUtil fallback helper | lib/bgutil/bgutil-ytdlp-fallback.sh | Imported; lifecycle simulations passed; live validation pending |
+| Poweramp launcher | lib/poweramp/poweramp-open | Imported; provenance and license pending |
+| aria2c adapter | lib/aria2/aria2c | Imported; provenance and license pending |
+| Kuaishou downloader | components/experimental/kuaishou/ksdl | Experimental; provenance review pending |
+
+These are local helper scripts, not the upstream projects they integrate
+with. Their provenance and licensing must be assessed independently.

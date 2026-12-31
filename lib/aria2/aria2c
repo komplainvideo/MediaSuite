@@ -1,0 +1,297 @@
+#!/data/data/com.termux/files/usr/bin/python
+
+import os
+import sys
+import time
+import json
+import socket
+import secrets
+import signal
+import subprocess
+import urllib.request
+
+REAL_ARIA2 = "/data/data/com.termux/files/usr/bin/aria2c"
+
+
+# Di luar mediadl, teruskan langsung ke binary asli.
+if os.environ.get("MEDIADL_ARIA2_UI") != "1":
+    os.execv(REAL_ARIA2, [REAL_ARIA2] + sys.argv[1:])
+
+if not os.path.isfile(REAL_ARIA2):
+    print("aria2c asli tidak ditemukan.", file=sys.stderr)
+    sys.exit(127)
+
+
+def get_port():
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+def fmt_bytes(value):
+    value = float(value or 0)
+
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.2f} {unit}"
+        value /= 1024
+
+
+def fmt_time(seconds):
+    if seconds is None or seconds < 0:
+        return "--:--"
+
+    seconds = int(seconds)
+    hours, rem = divmod(seconds, 3600)
+    minutes, seconds = divmod(rem, 60)
+
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+def rpc_call(port, secret, method, params=None):
+    if params is None:
+        params = []
+
+    body = {
+        "jsonrpc": "2.0",
+        "id": "mediadl",
+        "method": method,
+        "params": ["token:" + secret] + params,
+    }
+
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/jsonrpc",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+
+    with urllib.request.urlopen(request, timeout=1) as response:
+        result = json.loads(response.read())
+
+    if "error" in result:
+        raise RuntimeError(str(result["error"]))
+
+    return result.get("result")
+
+
+def get_statuses(port, secret):
+    return rpc_call(
+        port,
+        secret,
+        "aria2.tellActive",
+        [[
+            "gid",
+            "status",
+            "totalLength",
+            "completedLength",
+            "downloadSpeed",
+            "connections",
+            "files",
+        ]],
+    ) or []
+
+
+def make_display_lines(statuses):
+    total = sum(int(x.get("totalLength") or 0) for x in statuses)
+    done = sum(int(x.get("completedLength") or 0) for x in statuses)
+    speed = sum(int(x.get("downloadSpeed") or 0) for x in statuses)
+    connections = sum(int(x.get("connections") or 0) for x in statuses)
+
+    percent = done * 100 / total if total else 0
+    eta = (total - done) / speed if speed > 0 and total else None
+
+    filename = "Unduhan aria2c"
+
+    for item in statuses:
+        files = item.get("files") or []
+        if files:
+            filename = os.path.basename(files[0].get("path", "")) or filename
+            break
+
+    width = 32
+    filled = round(width * percent / 100)
+    bar = "#" * filled + "-" * (width - filled)
+
+    percent_text = f"{percent:6.2f}%" if total else "   --  "
+
+    return [
+        "========== MEDIADL / ARIA2 ==========",
+        filename,
+        "",
+        f"Progres     : [{bar}] {percent_text}",
+        f"Terunduh    : {fmt_bytes(done)} / {fmt_bytes(total)}",
+        f"Kecepatan   : {fmt_bytes(speed)}/s",
+        f"Koneksi     : {connections}",
+        f"Estimasi    : {fmt_time(eta)}",
+        "=====================================",
+    ]
+
+
+def draw(statuses, previous_lines=None):
+    lines = make_display_lines(statuses)
+
+    # Pertama kali: cetak normal.
+    if previous_lines is None:
+        sys.stdout.write("\n".join(lines) + "\n")
+    else:
+        # Kembali ke baris pertama monitor tanpa menghapus layar.
+        sys.stdout.write(f"\033[{len(previous_lines)}A")
+
+        for line in lines:
+            sys.stdout.write("\r\033[2K" + line + "\n")
+
+    sys.stdout.flush()
+    return lines
+
+
+def stop_child(process):
+    if process.poll() is not None:
+        return process.returncode
+
+    # Anak berjalan dalam process group terpisah.
+    try:
+        os.killpg(process.pid, signal.SIGINT)
+    except ProcessLookupError:
+        pass
+
+    try:
+        return process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+    try:
+        return process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+    return process.wait()
+
+
+def wait_with_interrupt(process):
+    try:
+        return process.wait()
+    except KeyboardInterrupt:
+        print("\nMenghentikan aria2c...", flush=True)
+        return stop_child(process)
+
+
+def main():
+    if not os.path.isfile(REAL_ARIA2):
+        print("aria2c asli tidak ditemukan.", file=sys.stderr)
+        return 127
+
+    port = get_port()
+    secret = secrets.token_hex(16)
+
+    rpc_options = [
+        "--enable-rpc=true",
+        "--rpc-listen-all=false",
+        f"--rpc-listen-port={port}",
+        f"--rpc-secret={secret}",
+        "--console-log-level=error",
+        "--show-console-readout=false",
+    ]
+
+    command = [REAL_ARIA2] + rpc_options + sys.argv[1:]
+
+    try:
+        process = subprocess.Popen(
+            command,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        print(f"Gagal menjalankan aria2c: {exc}", file=sys.stderr)
+        return 127
+
+    # Non-terminal: tidak memakai monitor.
+    if not sys.stdout.isatty():
+        return wait_with_interrupt(process)
+
+    previous_lines = None
+    ready = False
+
+    try:
+        for _ in range(40):
+            if process.poll() is not None:
+                return process.returncode
+
+            try:
+                rpc_call(port, secret, "aria2.getVersion")
+                ready = True
+                break
+            except Exception:
+                time.sleep(0.15)
+
+        if not ready:
+            print(
+                "Monitor RPC tidak tersedia; unduhan tetap berjalan.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return wait_with_interrupt(process)
+
+        rpc_failures = 0
+
+        while process.poll() is None:
+            try:
+                statuses = get_statuses(port, secret)
+
+                if statuses:
+                    previous_lines = draw(statuses, previous_lines)
+
+                rpc_failures = 0
+
+            except Exception as exc:
+                rpc_failures += 1
+
+                if rpc_failures >= 3:
+                    print(
+                        "\nKoneksi monitor RPC terputus. "
+                        "Unduhan tetap berjalan tanpa monitor.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return wait_with_interrupt(process)
+
+            time.sleep(0.5)
+
+    except KeyboardInterrupt:
+        print("\nMenghentikan aria2c...", flush=True)
+        return stop_child(process)
+
+    result = process.wait()
+
+    if previous_lines is not None:
+        print()
+
+    if result == 0:
+        print("Unduhan selesai.")
+    else:
+        print(f"aria2c berhenti dengan kode: {result}")
+
+    return result
+
+
+if __name__ == "__main__":
+    signal.signal(
+        signal.SIGTERM,
+        lambda signum, frame: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+
+    sys.exit(main())

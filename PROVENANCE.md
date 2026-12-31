@@ -87,3 +87,30 @@ No claim is made that the helper itself is licensed under the Poweramp API
 license. The API license and the helper's own provenance are tracked
 separately. Do not distribute the helper until its own provenance and
 licensing status are resolved.
+
+## Local MediaSuite scripts
+
+The following files are imported from the development device's local
+`~/bin/` directory. Their hashes identify the imported snapshots; they
+do not establish original authorship or licensing.
+
+| Script | Repository path | SHA-256 |
+|---|---|---|
+| mediadl | `src/mediadl/mediadl` | `638341a0585a1b447124f76ed7cd5d2330bbb598ad6d8b3740a9fdc0d227dc40` |
+| ytpoweramp | `src/ytpoweramp/ytpoweramp` | `50c2573f90662bb0969a2013553662048db3b661e12e2558e7d15e30d7bc81ff` |
+| BGUtil fallback helper | `lib/bgutil/bgutil-ytdlp-fallback.sh` | `553dace945981001e1580ee1c9dcc8f62d28b56e6b38a5caa91c3f10a0119b68` |
+| poweramp-open | `lib/poweramp/poweramp-open` | `6d71eb099a9cc22a0b51478ce32bf2b1b6a32e38c85008f0eb516cdbe81eb0e0` |
+| aria2c adapter | `lib/aria2/aria2c` | `a24ab4631c47baf360489640f0533f4f5a05e7ed27dcfcbdf9f0d6ef2026a4c98` |
+| ksdl | `components/experimental/kuaishou/ksdl` | `95f400adc4534f1c9a42cc6616244cc072e0a7bff361641581a349a020054c75` |
+
+### Pending local-script provenance
+
+- `mediadl`: original authorship and complete source history not yet documented.
+- `ytpoweramp`: original authorship and complete source history not yet documented.
+- `bgutil-ytdlp-fallback.sh`: local integration helper; its own provenance and license are separate from the upstream BGUtil provider.
+- `aria2c`: local adapter; original source and license remain unverified.
+- `poweramp-open`: local helper; original source and license remain unverified.
+- `ksdl`: experimental local reimplementation; upstream/source relationship and license remain unverified.
+
+No license is asserted for a local script solely because it invokes,
+integrates with, or communicates with a third-party project.
