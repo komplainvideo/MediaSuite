@@ -199,7 +199,11 @@ def main():
                         )
                         counter += 1
 
-                    shutil.move(str(source), str(destination))
+                    try:
+                        shutil.move(str(source), str(destination))
+                    except OSError as exc:
+                        print(f"[ksdl] Gagal memindahkan hasil: {exc}")
+                        return 1
 
                     print(f"\n[ksdl] BERHASIL: {destination}")
                     print(

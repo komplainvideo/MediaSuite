@@ -33,7 +33,7 @@ Date: 2026-12-31
 | Component | Status |
 |---|---|
 | Kuaishou plugin | Excluded pending provenance and license |
-| ksdl | Imported; Python syntax check passed; experimental local reimplementation; provenance and license review pending |
+| ksdl | Functional download tested; video validated with ffprobe; experimental local reimplementation; provenance and license review pending |
 | KS-Downloader fallback | Excluded from MediaSuite integration |
 
 ## Release policy

@@ -101,7 +101,7 @@ do not establish original authorship or licensing.
 | BGUtil fallback helper | `lib/bgutil/bgutil-ytdlp-fallback.sh` | `553dace945981001e1580ee1c9dcc8f62d28b56e6b38a5caa91c3f10a0119b68` |
 | poweramp-open | `lib/poweramp/poweramp-open` | `6d71eb099a9cc22a0b51478ce32bf2b1b6a32e38c85008f0eb516cdbe81eb0e0` |
 | aria2c adapter | `lib/aria2/aria2c` | `a24ab4631c47baf360489640f0533f4f5a05e7ed27dcfcbdf9f0d6ef2026a4c98` |
-| ksdl | `components/experimental/kuaishou/ksdl` | `95f400adc4534f1c9a42cc6616244cc072e0a7bff361641581a349a020054c75` |
+| ksdl | `components/experimental/kuaishou/ksdl` | `e9d31c52522bd4d654cb148217331ef570a08656ad8bec4b518f81d2ab41eeb1` |
 
 ### Pending local-script provenance
 
