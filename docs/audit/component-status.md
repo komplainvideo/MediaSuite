@@ -16,7 +16,7 @@ Date: 2026-12-31
 |---|---|
 | BGUtil fallback helper | Lifecycle simulations passed; live YouTube validation pending |
 | aria2c adapter | Provenance and license pending |
-| poweramp-open | Used by ytpoweramp; provenance and license pending |
+| poweramp-open | Uses official Poweramp External API; helper provenance and license pending |
 | poweramp-notify-play | Legacy; not used by current ytpoweramp; excluded from MediaSuite |
 
 ## External dependencies

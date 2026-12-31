@@ -57,3 +57,33 @@ Do not redistribute until provenance and licensing are established.
 - Commit author: Brian Le
 - License: GNU GPL v3
 - Runtime policy: on-demand fallback; stop after operation.
+
+## Poweramp External API integration
+
+- Local helper: `~/bin/poweramp-open`.
+- Current consumer: `ytpoweramp`.
+- Integration target: Poweramp Android application.
+- Official API repository: https://github.com/maxmpz/powerampapi
+- API reference: `poweramp_api_lib/src/main/java/com/maxmpz/poweramp/player/PowerampAPI.java`
+- API documentation: `poweramp_api_lib/readme.md`
+- API author/copyright holder: Maksim Petrov.
+- Current helper uses:
+  - Action: `com.maxmpz.audioplayer.API_COMMAND`
+  - Receiver: `com.maxmpz.audioplayer/.player.PowerampAPIReceiver`
+  - Integer command: `OPEN_TO_PLAY` (`20`)
+  - Data URI: local audio file URI.
+
+The official API source documents the broadcast receiver as the preferred
+target for command intents. The API Activity is available when an Activity
+target or foreground UI launch is required.
+
+The helper's original author and source provenance remain unverified.
+Local inspection found an older Activity-based implementation in the
+December 15 backup and an active broadcast-based implementation. This
+history does not establish authorship or prove that the helper was copied
+from the official API repository.
+
+No claim is made that the helper itself is licensed under the Poweramp API
+license. The API license and the helper's own provenance are tracked
+separately. Do not distribute the helper until its own provenance and
+licensing status are resolved.
