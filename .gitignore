@@ -1,0 +1,41 @@
+# Credentials and authentication
+.env
+.env.*
+!.env.example
+cookies.txt
+cookies*.txt
+*cookie*.txt
+*.token
+*.secret
+*.pem
+*.key
+id_rsa
+id_ed25519
+hosts.yml
+
+# Local application data
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.log.*
+logs/
+
+# Temporary and backup files
+*.tmp
+*.temp
+*.bak
+*.backup
+*.old
+*.orig
+*~
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local configuration
+config.local.*
+local.conf
