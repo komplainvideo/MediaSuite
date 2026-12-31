@@ -25,17 +25,33 @@ Project: https://github.com/Brainicism/bgutil-ytdlp-pot-provider
 Author: Brian Le
 License: GPL-3.0
 
+## Kuaishou yt-dlp extractor
+
+The initial Kuaishou extractor prototype was developed with ChatGPT
+assistance during the user's development sessions, with collaborative
+testing and debugging by the user.
+
+The active extractor evolved from that prototype. Individual authorship
+of all subsequent changes has not been fully traced.
+
+- Runtime component: `~/.config/yt-dlp/plugins/kuaishou/`
+- Repository component: `components/experimental/kuaishou/plugin/`
+- License: not yet established
+- Redistribution: review authorship and third-party contributions first
+
 ## Local helper scripts
 
-The MediaSuite repository includes local helper scripts imported from the
-development device. Their original authorship and source provenance are
-still being investigated. No third-party authorship is claimed for these
-helpers, and no license is asserted until verification is complete.
+The following local helpers have separate provenance and licensing
+reviews. No third-party authorship or license is asserted without
+verification.
 
 - `lib/bgutil/bgutil-ytdlp-fallback.sh`
 - `lib/poweramp/poweramp-open`
 - `lib/aria2/aria2c`
 - `components/experimental/kuaishou/ksdl`
+
+`ksdl` is a wrapper/orchestrator and is distinct from the Kuaishou
+yt-dlp extractor. KS-Downloader is a separate fallback project.
 
 The local `mediadl` and `ytpoweramp` application scripts are maintained
 as part of this personal development project. Their historical source

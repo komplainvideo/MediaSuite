@@ -3,7 +3,7 @@
 ## Origin
 
 - Project: Kuaishou / Kwai yt-dlp extractor plugin
-- Initial development: 15 December 2026
+- Initial development: 16 December 2026
 - Initial working version: 16 December 2026
 - Original development: ChatGPT-assisted development
 - Development process: Collaborative development with the user

@@ -37,17 +37,41 @@ It must be preserved and documented separately from upstream code.
 - License: Unlicense
 - Runtime status: loaded by yt-dlp
 
-## Kuaishou plugin
+## Kuaishou yt-dlp extractor
 
-- Local path: ~/.config/yt-dlp/plugins/kuaishou/
+- Component path: components/experimental/kuaishou/plugin/
+- Runtime path: ~/.config/yt-dlp/plugins/kuaishou/
 - Active file: yt_dlp_plugins/extractor/kuaishou.py
 - Size: 15036 bytes
-- Baseline date recorded: 2026-12-16
-- Active file and baseline SHA-256:
+- Initial prototype development: 16 December 2026
+- Initial functional verification: 16 December 2026
+- Initial prototype: ChatGPT-assisted development
+- Development process: collaborative with the user
+- Active file SHA-256:
   620412f5f35ee121307b4d5591ec0d939e13c16b1bb601c0e9b7c3003605cedc
 
-Original author, original source and license are not verified.
-Do not redistribute until provenance and licensing are established.
+The initial prototype origin is documented. Individual authorship of
+subsequent modifications has not been fully traced.
+
+The implementation uses public Kuaishou share pages and SSR/Apollo
+state. No login, CAPTCHA bypass, private API, or signature-generation
+implementation is claimed.
+
+KS-Downloader is a separate project. No evidence of direct code copying
+has been established; this is not a formal clean-room audit.
+
+No explicit license has been established for this plugin. Review
+authorship and third-party contributions before redistribution.
+
+## Kuaishou wrapper and fallback
+
+- Wrapper: components/experimental/kuaishou/ksdl
+- Runtime wrapper path: ~/bin/ksdl
+- KS-Downloader fallback: separate project at ~/KS-Downloader
+- The wrapper relies on the Kuaishou yt-dlp extractor for extraction
+  and downloading.
+- The fallback is a separate dependency, not part of the extractor.
+- Wrapper authorship, source provenance, and license remain under review.
 
 ## BGUtil PO Token Provider
 
