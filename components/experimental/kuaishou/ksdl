@@ -102,6 +102,27 @@ def main():
 
     video_id = data.get("id", "kuaishou")
 
+    # Skip video yang ID-nya sudah ditemukan di folder output.
+    # Mendukung nama file ID langsung maupun ID di dalam tanda kurung siku.
+    if video_id and video_id != "kuaishou":
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9]){re.escape(video_id)}(?![A-Za-z0-9])"
+        )
+
+        existing = [
+            p for p in OUTDIR.iterdir()
+            if p.is_file()
+            and p.stat().st_size > 0
+            and pattern.search(p.stem)
+        ]
+
+        if existing:
+            print()
+            print(f"[ksdl] SKIP: video {video_id} sudah ada.")
+            for p in existing:
+                print(f"[ksdl] File: {p.name}")
+            return 0
+
     with tempfile.TemporaryDirectory(
         prefix="ksdl-",
         dir=str(OUTDIR)
